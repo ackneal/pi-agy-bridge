@@ -33,7 +33,9 @@ export function resolveEffort(model: Model<any>, options: SimpleStreamOptions | 
   const selection = options as (SimpleStreamOptions & { reasoningEffort?: unknown; thinkingLevel?: unknown }) | undefined;
   const effort = selection?.reasoningEffort ?? selection?.reasoning ?? selection?.thinkingLevel;
   if (effort === undefined) return undefined;
-  if (effort !== "low" && effort !== "medium" && effort !== "high") throw new Error(`Unsupported ACP thinking_level: ${String(effort)}`);
+  if (effort !== "low" && effort !== "medium" && effort !== "high" && effort !== "xhigh" && effort !== "max") {
+    throw new Error(`Unsupported ACP thinking_level: ${String(effort)}`);
+  }
   if (model.thinkingLevelMap?.[effort] === null) throw new Error(`Unsupported ACP thinking_level for ${model.id}: ${effort}`);
   return effort;
 }

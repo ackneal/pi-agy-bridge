@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { Context, Model, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
 import { Connection } from "./connection.ts";
-import { RuntimeSession } from "./runtime.ts";
+import { RuntimeSession, type CliReasoningEffort } from "./runtime.ts";
 import { composeSystemPrompt, composeBaseSystemPrompt, fingerprintSystemPrompt } from "./instructions.ts";
 import { BridgeIPC } from "../../bridge/ipc.ts";
 import { calculateSyncKey, type LiveSession } from "../../session/session.ts";
@@ -11,30 +11,31 @@ import { validateAgyVersion } from "../../runtime/version.ts";
 import { debugLog } from "../../shared/debug.ts";
 import type { BridgeMessage } from "../types.ts";
 
+const SUPPORTED_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const satisfies readonly CliReasoningEffort[];
+const EFFORT_SUFFIX = new RegExp(`^(.+)-(${SUPPORTED_EFFORTS.join("|")})$`, "i");
+
+function isSupportedEffort(value: unknown): value is CliReasoningEffort {
+  return SUPPORTED_EFFORTS.some((effort) => effort === value);
+}
+
 export function resolveModelAndEffort(
   modelId: string,
   options?: SimpleStreamOptions,
   thinkingLevelMap?: Model<any>["thinkingLevelMap"],
-): { baseModel: string; effort?: "low" | "medium" | "high" | undefined } {
-  const requested =
-    (options as any)?.reasoningEffort ??
-    (options as any)?.reasoning ??
-    (options as any)?.thinkingLevel;
-
-  let effort: "low" | "medium" | "high" | undefined;
-  if (requested === "low" || requested === "medium" || requested === "high") {
-    effort = requested;
-  } else if (requested !== undefined) {
-    throw new Error(`Unsupported Antigravity reasoning effort: ${String(requested)}. Supported values: low, medium, high.`);
+): { baseModel: string; effort?: CliReasoningEffort | undefined } {
+  const selection = options as (SimpleStreamOptions & { reasoningEffort?: unknown; thinkingLevel?: unknown }) | undefined;
+  const requested = selection?.reasoningEffort ?? selection?.reasoning ?? selection?.thinkingLevel;
+  if (requested !== undefined && !isSupportedEffort(requested)) {
+    throw new Error(`Unsupported Antigravity reasoning effort: ${String(requested)}. Supported values: ${SUPPORTED_EFFORTS.join(", ")}.`);
   }
 
+  let effort = requested;
   let baseModel = modelId;
-  const match = modelId.match(/^(.+)-(low|medium|high)$/i);
-  if (match?.[1]) {
+  const match = modelId.match(EFFORT_SUFFIX);
+  const suffix = match?.[2]?.toLowerCase();
+  if (match?.[1] && isSupportedEffort(suffix)) {
     baseModel = match[1];
-    if (!effort) {
-      effort = match[2]?.toLowerCase() as "low" | "medium" | "high" | undefined;
-    }
+    effort ??= suffix;
   }
 
   if (effort && thinkingLevelMap?.[effort] === null) {

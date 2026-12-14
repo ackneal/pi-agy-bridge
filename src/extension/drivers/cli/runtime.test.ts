@@ -7,7 +7,7 @@ import { describe, test } from "node:test";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { PromptResponse } from "@agentclientprotocol/sdk/unstable";
 import type { Model, Usage } from "@earendil-works/pi-ai";
-import { AcpSessionClient, RuntimeSession, serializeContent, type RuntimeConnection } from "./runtime.ts";
+import { AcpSessionClient, RuntimeSession, serializeContent, type CliReasoningEffort, type RuntimeConnection } from "./runtime.ts";
 import type { BridgeMessage, RuntimeEvent } from "../types.ts";
 
 function option(id: string, value: string): Extract<acp.SessionConfigOption, { type: "select" }> {
@@ -67,8 +67,18 @@ const model: Model<"google-generative-ai"> = {
   reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000, maxTokens: 100,
 };
 
-const configCases: { name: string; arrange: (connection: MockConnection) => void; effort?: "high"; error?: RegExp }[] = [
+const configCases: { name: string; arrange: (connection: MockConnection) => void; effort?: CliReasoningEffort; error?: RegExp }[] = [
   { name: "applies model and thought_level", arrange: () => {}, effort: "high" },
+  ...(["xhigh", "max"] as const).flatMap((effort) => [
+    { name: `applies ${effort} offered by the selected model`, effort, arrange: (c: MockConnection) => {
+      const apply = c.setConfig;
+      c.setConfig = (params, method) => {
+        if (params.configId === "model") c.configOptions[1] = option("thought_level", effort);
+        return apply(params, method);
+      };
+    } },
+    { name: `rejects ${effort} absent from the ACP session`, effort, arrange: () => {}, error: new RegExp(`unsupported thought_level: ${effort}`) },
+  ]),
   { name: "supports thinking_level alias", arrange: (c) => { c.configOptions[1] = option("thinking_level", "high"); }, effort: "high" },
   { name: "accepts grouped options", arrange: (c) => { c.configOptions[0] = { ...option("model", options.model), options: [{ group: "models", name: "Models", options: [{ name: options.model, value: options.model }] }] }; } },
   { name: "rejects missing model", arrange: (c) => { c.configOptions = []; }, error: /required configuration is unavailable: model/ },
@@ -98,6 +108,9 @@ describe("AcpSessionClient configuration", () => {
         assert.equal(client.isRunning, false);
         assert.equal(connection.isRunning, false);
         assert.equal(connection.listeners.size, 0);
+        if (row.effort === "xhigh" || row.effort === "max") {
+          assert.ok(!connection.requests.some(({ params }) => params && typeof params === "object" && "value" in params && params.value === row.effort));
+        }
       } else {
         await client.prepare();
         assert.equal(client.isRunning, true);

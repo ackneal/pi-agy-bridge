@@ -132,6 +132,54 @@ for (const scenario of ["subscriptions", "already cancelled", "startup cancellat
   });
 }
 
+for (const [debug, interactive] of [[false, false], [true, false], [true, true]] as const) {
+  test(`Connection keeps split OAuth stderr private (debug=${debug}, interactive=${interactive})`, async (t) => {
+    const previousDebug = process.env.AGY_BRIDGE_DEBUG;
+    process.env.AGY_BRIDGE_DEBUG = debug ? "1" : "0";
+    t.after(() => {
+      if (previousDebug === undefined) delete process.env.AGY_BRIDGE_DEBUG;
+      else process.env.AGY_BRIDGE_DEBUG = previousDebug;
+    });
+    const write = t.mock.method(process.stderr, "write", () => true);
+    const connection = new Connection({
+      executable: process.execPath,
+      cwd: process.cwd(),
+      args: ["-e", `
+        const readline = require('node:readline');
+        readline.createInterface({ input: process.stdin }).once('line', async (line) => {
+          const { id } = JSON.parse(line);
+          process.stderr.write('synthetic-leading-secret\\nOpen the following link to authen');
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          process.stderr.write('ticate the ACP server: https://example.invalid/?state=synthetic-split');
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          process.stderr.write('-secret\\n');
+          if (${interactive}) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: 1 } }) + '\\n');
+        });
+      `],
+      requestTimeoutMs: 5000,
+      allowInteractiveAuthentication: interactive,
+    });
+
+    try {
+      if (interactive) {
+        assert.equal((await connection.start()).protocolVersion, 1);
+        assert.equal(connection.isRunning, true);
+      } else {
+        await assert.rejects(connection.start(), (error) => error instanceof acp.RequestError &&
+          error.code === -32000 && error.message === "Authentication required. Run /login to authenticate.");
+        assert.equal(connection.isRunning, false);
+      }
+    } finally {
+      await connection.dispose();
+    }
+
+    const output = write.mock.calls.map(({ arguments: [chunk] }) => String(chunk)).join("");
+    assert.doesNotMatch(output, /synthetic|-secret|example\.invalid|Open the following link/);
+    if (debug && !interactive) assert.match(output, /Authentication required\. Run \/login/);
+    else assert.doesNotMatch(output, /Authentication required/);
+  });
+}
+
 for (const requestTimeoutMs of [0, -1, Infinity, NaN]) {
   test(`Connection rejects invalid timeout ${requestTimeoutMs}`, () => {
     assert.throws(() => new Connection({ executable: process.execPath, cwd: process.cwd(), requestTimeoutMs }), /positive and finite/);
