@@ -54,6 +54,15 @@ export interface PrepareDriverInput {
   readonly mode: SessionMode;
 }
 
+export interface PreparedDriverSession<Session extends DriverSession = DriverSession> {
+  proc: Session;
+  mcpServer: BridgeIPC;
+  reconstructContext: boolean;
+  modelId: string;
+  /** Include just-completed Pi tool outputs when rebuilding instead of handing them off to a parked prompt. */
+  replayToolResultsFrom?: number;
+}
+
 export interface BridgeDriver {
   readonly id: DriverId;
   readonly label: string;
@@ -65,7 +74,7 @@ export interface BridgeDriver {
   onInstallationProgress?: ((progress: DriverInstallationProgress) => void) | undefined;
   validateSelection(model: Model<any>, options: SimpleStreamOptions | undefined): void;
   /** Returns the runtime already owned by input.session, whether reused or newly installed. */
-  prepareSession(input: PrepareDriverInput): Promise<{ proc: DriverSession; mcpServer: BridgeIPC; reconstructContext: boolean; modelId: string }>;
+  prepareSession(input: PrepareDriverInput): Promise<PreparedDriverSession>;
   /** Undefined retains the cached/default catalog when safe discovery is unavailable. */
   discoverModels(signal: AbortSignal): Promise<AnyModel[] | undefined>;
   /** Undefined means quota is unavailable; authentication must be checked via probe instead. */

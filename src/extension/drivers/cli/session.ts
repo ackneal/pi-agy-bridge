@@ -5,11 +5,11 @@ import { RuntimeSession, type CliReasoningEffort } from "./runtime.ts";
 import { composeSystemPrompt, composeBaseSystemPrompt, fingerprintSystemPrompt } from "./instructions.ts";
 import { BridgeIPC } from "../../bridge/ipc.ts";
 import { calculateSyncKey, type LiveSession } from "../../session/session.ts";
-import type { RuntimeSessionStore, RuntimeSessionSync } from "../../session/state.ts";
+import type { RuntimeSessionDecision, RuntimeSessionStore, RuntimeSessionSync } from "../../session/state.ts";
 import { DEFAULT_AGY_PLUGIN_DIR, buildCliProcessEnvironment } from "../../discovery/plugin-install.ts";
 import { validateAgyVersion } from "../../runtime/version.ts";
 import { debugLog } from "../../shared/debug.ts";
-import type { BridgeMessage } from "../types.ts";
+import type { BridgeMessage, PreparedDriverSession } from "../types.ts";
 
 const SUPPORTED_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const satisfies readonly CliReasoningEffort[];
 const EFFORT_SUFFIX = new RegExp(`^(.+)-(${SUPPORTED_EFFORTS.join("|")})$`, "i");
@@ -65,7 +65,7 @@ export async function prepareRuntime(
   selection: ReturnType<typeof resolveModelAndEffort>,
   preparationId: symbol,
   standalone = false,
-): Promise<{ proc: RuntimeSession; mcpServer: BridgeIPC; reconstructContext: boolean; modelId: string }> {
+): Promise<PreparedDriverSession<RuntimeSession>> {
   const checkPreparation = () => {
     options?.signal?.throwIfAborted();
     if (!liveSession.ownsPreparation(preparationId)) {
@@ -105,8 +105,9 @@ export async function prepareRuntime(
   const checkpoint = standalone ? undefined : await dependencies.store.get(liveSession.piSessionId, dependencies.sessionVersion);
   checkPreparation();
 
-  const decision = standalone ? { action: "rebuild" as const } : dependencies.sync.decide(liveSession, {
+  const decision: RuntimeSessionDecision = standalone ? { action: "rebuild" } : dependencies.sync.decide(liveSession, {
     syncKey,
+    tools,
     ...(compatibilityKey !== undefined ? { compatibilityKey } : {}),
     ...(expectedConversationId ? { conversationId: expectedConversationId } : {}),
     messages: context.messages,
@@ -148,6 +149,7 @@ export async function prepareRuntime(
   await liveSession.dispose({
     preserveConversation: decision.action === "resume",
     preserveResources: decision.action === "resume" && decision.conversationId === liveSession.conversationId,
+    stopBeforeClosingBroker: decision.action === "rebuild" && decision.catalogChanged === true,
     preparationId,
   });
   checkPreparation();
@@ -251,5 +253,9 @@ export async function prepareRuntime(
     }
   }
 
-  return { ...await startRuntime(), reconstructContext: true };
+  return {
+    ...await startRuntime(), reconstructContext: true,
+    ...(decision.action === "rebuild" && decision.replayToolResultsFrom !== undefined
+      ? { replayToolResultsFrom: decision.replayToolResultsFrom } : {}),
+  };
 }

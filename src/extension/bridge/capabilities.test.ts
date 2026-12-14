@@ -88,6 +88,19 @@ describe("CapabilityGateway", () => {
     description: "Echo input",
     parameters: Type.Object({ message: Type.String() }),
   };
+  it("compares the advertised catalog, not Pi-only metadata or object order", () => {
+    const echo: Tool = { ...tool, parameters: { type: "object", properties: { message: { type: "string", description: "Value" } } } };
+    const relay = new CapabilityGateway([echo, ptyTool]);
+    const equivalent = {
+      ...echo, label: "Pi-only metadata",
+      parameters: { properties: { message: { description: "Value", type: "string" } }, type: "object" },
+    };
+    assert.equal(relay.matchesToolCatalog([ptyTool, equivalent]), true);
+    assert.equal(relay.matchesToolCatalog([echo]), false);
+    assert.equal(relay.matchesToolCatalog([ptyTool, { ...echo, description: "Different description" }]), false);
+    assert.equal(relay.matchesToolCatalog([ptyTool, { ...echo, parameters: Type.Object({ message: Type.Number() }) }]), false);
+  });
+
   it("turns MCP calls into Pi ToolCalls and resolves only matching results", async () => {
     const relay = new CapabilityGateway([tool]);
     const batches: any[] = [];

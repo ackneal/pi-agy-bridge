@@ -65,27 +65,44 @@ export interface McpToolResult {
   isError?: boolean;
 }
 
+function createToolCatalog(tools: readonly Tool[]): Map<string, McpToolDefinition> {
+  return new Map(tools.map((tool) => [tool.name, piToolToMcpTool(tool)]));
+}
+
+function serializeToolCatalog(catalog: Map<string, McpToolDefinition>): string {
+  // Tool order and JSON object member order do not change the declarations.
+  const tools = [...catalog.keys()].sort().map((name) => catalog.get(name));
+  return JSON.stringify(tools, (_key, value: unknown) => isRecord(value)
+    ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]))
+    : value);
+}
+
 export class PiToolAdapter {
-  private readonly tools: Map<string, Tool>;
+  private readonly tools: Map<string, McpToolDefinition>;
+  private readonly catalog: string;
   private readonly resources: SessionResources | undefined;
 
   constructor(tools: readonly Tool[], resources?: SessionResources) {
-    this.tools = new Map(tools.map((tool) => [tool.name, tool]));
+    this.tools = createToolCatalog(tools);
+    this.catalog = serializeToolCatalog(this.tools);
     this.resources = resources;
   }
 
-  public list(): ReturnType<typeof piToolToMcpTool>[] {
-    return [...this.tools.values()].map(piToolToMcpTool);
+  public list(): McpToolDefinition[] {
+    return [...this.tools.values()];
+  }
+
+  public matchesToolCatalog(tools: readonly Tool[]): boolean {
+    return this.catalog === serializeToolCatalog(createToolCatalog(tools));
   }
 
   public createCall(name: string, args: JsonObject): ToolCall | undefined {
-    const tool = this.tools.get(name);
-    if (!tool) return undefined;
+    if (!this.tools.has(name)) return undefined;
     return {
       type: "toolCall",
       id: `pi_${randomUUID()}`,
-      name: tool.name,
-      arguments: tool.name === "pty" ? this.restoreTerminalHandles(args) as JsonObject : args,
+      name,
+      arguments: name === "pty" ? this.restoreTerminalHandles(args) as JsonObject : args,
     };
   }
 
@@ -214,6 +231,10 @@ export class CapabilityGateway {
     const tools = this.piTools.list();
     debugLog("mcp", "MCP tool list:", tools.map((tool) => tool.name));
     return tools;
+  }
+
+  public matchesToolCatalog(tools: readonly Tool[]): boolean {
+    return this.piTools.matchesToolCatalog(tools);
   }
 
   public setToolCallHandler(handler: ((batch: PiToolCallBatch) => void) | null): void {

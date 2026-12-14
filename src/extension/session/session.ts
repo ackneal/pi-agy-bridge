@@ -172,7 +172,12 @@ export class LiveSession {
     this.abortListener = null;
   }
 
-  public async dispose(options?: { preserveResources?: boolean; preserveConversation?: boolean; preparationId?: symbol }): Promise<void> {
+  public async dispose(options?: {
+    preserveResources?: boolean;
+    preserveConversation?: boolean;
+    preparationId?: symbol;
+    stopBeforeClosingBroker?: boolean;
+  }): Promise<void> {
     if (options?.preparationId !== undefined) {
       if (!this.ownsPreparation(options.preparationId)) return;
     } else {
@@ -181,6 +186,7 @@ export class LiveSession {
 
     const proc = this.activeProcess;
     const mcpServer = this.activeMcpServer;
+    const stopBeforeClosingBroker = options?.stopBeforeClosingBroker === true;
 
     this.activeProcess = null;
     this.activeMcpServer = null;
@@ -192,6 +198,10 @@ export class LiveSession {
     }
     this.clearAbortSignal();
     this.setRuntimeEventHandler(null);
+    if (stopBeforeClosingBroker) {
+      mcpServer?.setToolCallHandler(null);
+      mcpServer?.setTransportFailureHandler(null);
+    }
     if (!options?.preserveResources) this.resources.disposeAll();
 
     const previousDisposal = this.disposal;
@@ -199,6 +209,19 @@ export class LiveSession {
       // Abort listeners can start disposal before registry cleanup reaches us.
       if (previousDisposal) await previousDisposal;
 
+      const abortProcess = async () => {
+        if (!proc) return;
+        debugLog("session", "Disposing session: aborting active process");
+        try {
+          await proc.abort();
+        } catch (err) {
+          debugLog("session", "Error aborting active process during reset:", err);
+        }
+      };
+
+      // Stop a parked native prompt before dropping its MCP request. Otherwise
+      // the disconnect could wake it against the stale catalog during teardown.
+      if (stopBeforeClosingBroker) await abortProcess();
       if (mcpServer) {
         try {
           await mcpServer.close();
@@ -206,15 +229,7 @@ export class LiveSession {
           debugLog("session", "Error closing Pi MCP server during reset:", err);
         }
       }
-
-      if (proc) {
-        debugLog("session", "Disposing session: aborting active process");
-        try {
-          await proc.abort();
-        } catch (err) {
-          debugLog("session", "Error aborting active process during reset:", err);
-        }
-      }
+      if (!stopBeforeClosingBroker) await abortProcess();
     })();
     this.disposal = disposal;
 

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { Tool } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { LiveSession, PiContextAdapter } from "./session.ts";
 import { debugLog, isDebugEnabled } from "../shared/debug.ts";
@@ -146,11 +147,12 @@ function changedFields(expected: unknown, actual: unknown, prefix = "", depth = 
 export type RuntimeSessionDecision =
   | { action: "continue" }
   | { action: "resume"; conversationId: string }
-  | { action: "rebuild" };
+  | { action: "rebuild"; catalogChanged?: true; replayToolResultsFrom?: number };
 
 export interface RuntimeSessionSyncInput {
   /** Settings changes can resume a conversation or wait for pending tool calls. */
   syncKey: string;
+  tools?: readonly Tool[];
   compatibilityKey?: string;
   conversationId?: string;
   messages: readonly unknown[];
@@ -164,14 +166,26 @@ export class RuntimeSessionSync {
     // Validate even newly appended messages before continuing an existing runtime.
     const serializedMessages = input.messages.map(serializeMessage);
 
-    // A dead process cannot receive results for its outstanding MCP calls.
-    const deadPendingRuntime = session.activeMcpServer?.hasPendingCalls && !session.activeProcess?.isRunning;
     const syncedCount = this.getSyncedMessageCount(session);
+    const broker = session.activeMcpServer;
+    if (broker?.hasPendingCalls && input.tools && !broker.matchesToolCatalog(input.tools)) {
+      // Neither runtime can refresh our sidecar's per-connection MCP catalog.
+      // Reconstruct from Pi history (including any completed tool results),
+      // rather than resuming a native prompt with stale tool declarations.
+      debugLog("session", "Rebuilding parked runtime after MCP tool catalog changed");
+      // Only a matching live history gives us a trustworthy handoff boundary.
+      const replayToolResultsFrom = syncedCount !== undefined && this.matchesLiveSession(session, input, serializedMessages)
+        ? syncedCount : undefined;
+      return { action: "rebuild", catalogChanged: true, ...(replayToolResultsFrom !== undefined ? { replayToolResultsFrom } : {}) };
+    }
+
+    // A dead process cannot receive results for its outstanding MCP calls.
+    const deadPendingRuntime = broker?.hasPendingCalls && !session.activeProcess?.isRunning;
 
     const liveCompatibilityMatches = input.compatibilityKey === undefined || session.compatibilityKey === input.compatibilityKey;
     if (liveCompatibilityMatches && !deadPendingRuntime && this.matchesLiveSession(session, input, serializedMessages)) {
       if (session.activeProcess?.isRunning &&
-        (session.syncKey === input.syncKey || session.activeMcpServer?.hasPendingCalls)) {
+        (session.syncKey === input.syncKey || broker?.hasPendingCalls)) {
         return { action: "continue" };
       }
       if (session.conversationId) {
