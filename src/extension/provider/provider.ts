@@ -150,7 +150,7 @@ export function streamProvider(
           : message.content.filter((part): part is ContentPart => part.type === "text" || part.type === "image");
         return [{ role: "user" as const, content, timestamp: message.timestamp }];
       }) } : context;
-      const messages = prepareBridgeMessages(submissionContext, runtime.reconstructContext, syncedMessageCount, systemMessages);
+      const messages = prepareBridgeMessages(submissionContext, runtime.reconstructContext, syncedMessageCount, systemMessages, runtime.replayToolResultsFrom);
       await turn.send({ model, options, messages });
     } catch (error) {
       turn.fail(error);

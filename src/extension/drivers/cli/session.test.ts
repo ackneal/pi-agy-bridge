@@ -3,6 +3,7 @@ import { describe, test } from "node:test";
 import type { Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { LiveSession } from "../../session/session.ts";
 import { BridgeIPC } from "../../bridge/ipc.ts";
+import { parseModelsOutput } from "../../discovery/models.ts";
 import { Connection } from "./connection.ts";
 import { RuntimeSession } from "./runtime.ts";
 import { resolveModelAndEffort, prepareRuntime } from "./session.ts";
@@ -19,6 +20,11 @@ describe("resolveModelAndEffort", () => {
     { name: "base model without effort", modelId: "gemini-3.8-flash", expected: { baseModel: "gemini-3.8-flash", effort: undefined } },
     { name: "suffix effort", modelId: "gemini-3.8-flash-high", expected: { baseModel: "gemini-3.8-flash", effort: "high" } },
     { name: "case-insensitive suffix", modelId: "gemini-3.8-flash-HIGH", expected: { baseModel: "gemini-3.8-flash", effort: "high" } },
+    ...(["xhigh", "max"] as const).flatMap((effort) => [
+      { name: `supports ${effort} suffix`, modelId: `gemini-3.8-flash-${effort.toUpperCase()}`, expected: { baseModel: "gemini-3.8-flash", effort } },
+      { name: `defers ${effort} to ACP when no catalog is available`, modelId: "gemini-3.8-flash", options: { reasoning: effort }, expected: { baseModel: "gemini-3.8-flash", effort } },
+      { name: `rejects ${effort} when known unsupported`, modelId: "fixed-model", options: { reasoning: effort }, thinkingLevelMap: { [effort]: null }, error: /Unsupported Antigravity reasoning effort for fixed-model/ },
+    ]),
     ...["reasoningEffort", "reasoning", "thinkingLevel"].flatMap((key) => [
       { name: `${key} overrides suffix`, modelId: "gemini-3.8-flash-low", options: { [key]: "high" } as SimpleStreamOptions, expected: { baseModel: "gemini-3.8-flash", effort: "high" as const } },
       { name: `invalid ${key}`, modelId: "gemini-3.8-flash", options: { [key]: "invalid" } as SimpleStreamOptions, error: /Unsupported Antigravity reasoning effort: invalid/ },
@@ -34,6 +40,21 @@ describe("resolveModelAndEffort", () => {
       else assert.deepEqual(resolve(), row.expected);
     });
   }
+
+  test("accepts reasoning efforts advertised by the CLI catalog", () => {
+    const [model] = parseModelsOutput(`
+      gemini-3.8-flash-high   Gemini 3.8 Flash (High)
+      gemini-3.8-flash-xhigh  Gemini 3.8 Flash (XHigh)
+      gemini-3.8-flash-max    Gemini 3.8 Flash (Max)
+    `);
+    assert.ok(model);
+    for (const reasoning of ["high", "xhigh", "max"] as const) {
+      assert.equal(model.thinkingLevelMap?.[reasoning], reasoning);
+      assert.deepEqual(resolveModelAndEffort(model.id, { reasoning }, model.thinkingLevelMap), {
+        baseModel: "gemini-3.8-flash", effort: reasoning,
+      });
+    }
+  });
 });
 
 describe("prepareRuntime reuse", () => {

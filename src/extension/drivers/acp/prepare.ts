@@ -1,9 +1,9 @@
 import type { Context, Model, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
-import type { BridgeMessage } from "../types.ts";
+import type { BridgeMessage, PreparedDriverSession } from "../types.ts";
 import { BridgeIPC } from "../../bridge/ipc.ts";
 import { createMcpLaunchDescriptor } from "../../bridge/mcp-launch.ts";
 import { calculateSyncKey, type LiveSession } from "../../session/session.ts";
-import type { RuntimeSessionStore, RuntimeSessionSync } from "../../session/state.ts";
+import type { RuntimeSessionDecision, RuntimeSessionStore, RuntimeSessionSync } from "../../session/state.ts";
 import type { ConnectionOptions } from "./connection.ts";
 import { resolveEffort } from "./options.ts";
 import { debugLog } from "../../shared/debug.ts";
@@ -18,7 +18,7 @@ export async function prepareRuntime(
   dependencies: { store: Pick<RuntimeSessionStore, "get" | "delete">; sync: Pick<RuntimeSessionSync, "decide">; sessionVersion: string },
   liveSession: LiveSession, preparationId: symbol,
   standalone = false,
-): Promise<{ proc: RuntimeSession; mcpServer: BridgeIPC; reconstructContext: boolean; modelId: string }> {
+): Promise<PreparedDriverSession<RuntimeSession>> {
   const check = () => {
     options?.signal?.throwIfAborted();
     if (!liveSession.ownsPreparation(preparationId)) throw new Error("ACP preparation superseded");
@@ -41,8 +41,9 @@ export async function prepareRuntime(
   const checkpoint = standalone ? undefined : await dependencies.store.get(liveSession.piSessionId, dependencies.sessionVersion);
   check();
   const latest = [...context.messages].reverse().find((message) => message.role === "assistant");
-  const decision = standalone ? { action: "rebuild" as const } : dependencies.sync.decide(liveSession, {
+  const decision: RuntimeSessionDecision = standalone ? { action: "rebuild" } : dependencies.sync.decide(liveSession, {
     syncKey,
+    tools,
     ...(compatibilityKey !== undefined ? { compatibilityKey } : {}),
     messages: context.messages,
     ...(latest?.responseId ? { conversationId: latest.responseId } : {}),
@@ -56,7 +57,12 @@ export async function prepareRuntime(
   resolvedConnection ??= await connection.resolve();
   check();
 
-  await liveSession.dispose({ preparationId, preserveConversation: decision.action === "resume", preserveResources: decision.action === "resume" && decision.conversationId === liveSession.conversationId });
+  await liveSession.dispose({
+    preparationId,
+    preserveConversation: decision.action === "resume",
+    preserveResources: decision.action === "resume" && decision.conversationId === liveSession.conversationId,
+    stopBeforeClosingBroker: decision.action === "rebuild" && decision.catalogChanged === true,
+  });
   check();
 
   const startRuntime = async (conversationId?: string) => {
@@ -114,5 +120,9 @@ export async function prepareRuntime(
     }
   }
 
-  return { ...await startRuntime(), reconstructContext: true };
+  return {
+    ...await startRuntime(), reconstructContext: true,
+    ...(decision.action === "rebuild" && decision.replayToolResultsFrom !== undefined
+      ? { replayToolResultsFrom: decision.replayToolResultsFrom } : {}),
+  };
 }

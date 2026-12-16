@@ -47,6 +47,10 @@ export class BridgeIPC {
     return this.gateway.hasPendingCalls;
   }
 
+  public matchesToolCatalog(tools: readonly Tool[]): boolean {
+    return this.gateway.matchesToolCatalog(tools);
+  }
+
   public get bridgeUri(): string {
     if (!this.socketPath) throw new Error("Pi MCP bridge has not been started");
     return formatBridgeUri({

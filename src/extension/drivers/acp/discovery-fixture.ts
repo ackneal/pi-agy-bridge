@@ -41,7 +41,9 @@ const connection = acp.agent()
     if (mode === "failure") throw new acp.RequestError(-32001, "synthetic failure");
     return { sessionId: "synthetic", configOptions: mode === "missing" ? null : [{
       id: "model", name: "Model", type: "select", currentValue: "novel", options: mode === "empty" ? [] : [{ value: "novel", name: "Novel Model" }],
-    }, { id: "thinking_level", name: "Thinking", type: "select", currentValue: "high", options: [{ value: "high", name: "High" }] }] };
+    }, { id: "thinking_level", name: "Thinking", type: "select", currentValue: "high", options: [
+      { value: "high", name: "High" }, { value: "xhigh", name: "Extra High" }, { value: "max", name: "Max" },
+    ] }] };
   })
   .connect(acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>));
 await connection.closed;

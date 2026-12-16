@@ -4,6 +4,7 @@ import { Connection } from "./connection.ts";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { discoverModels, newDiscoverySession, withDiscovery } from "./discovery.ts";
+import { resolveEffort } from "./options.ts";
 
 for (const mode of ["catalog", "missing", "empty", "required", "browser", "fragmented-browser", "failure", "hang", "cancel"]) {
   test(`ACP discovery ${mode}`, async () => {
@@ -12,9 +13,15 @@ for (const mode of ["catalog", "missing", "empty", "required", "browser", "fragm
     const listeners = process.listenerCount("exit");
     if (mode === "catalog") {
       const models = await discoverModels(options);
-      assert.equal(models?.[0]?.id, "novel");
-      assert.equal(models?.[0]?.thinkingLevelMap?.high, "high");
-      assert.equal(models?.[0]?.thinkingLevelMap?.low, null);
+      const model = models?.[0];
+      assert.equal(model?.id, "novel");
+      assert.equal(model.thinkingLevelMap?.low, null);
+      assert.equal(resolveEffort(model, undefined), undefined);
+      assert.throws(() => resolveEffort(model, { reasoning: "low" }), /Unsupported ACP thinking_level for novel: low/);
+      for (const reasoning of ["high", "xhigh", "max"] as const) {
+        assert.equal(model.thinkingLevelMap?.[reasoning], reasoning);
+        assert.equal(resolveEffort(model, { reasoning }), reasoning);
+      }
     } else if (["required", "browser", "fragmented-browser"].includes(mode)) {
       assert.equal(await discoverModels(options), undefined, "login must not replace the cached catalog");
     } else {

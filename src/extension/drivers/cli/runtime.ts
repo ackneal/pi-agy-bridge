@@ -26,11 +26,13 @@ export interface RuntimeConnection extends Pick<Connection, "start" | "isRunning
   onClose?: (handler: (error: unknown) => void) => () => void;
 }
 
+export type CliReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
 export interface AcpSessionClientOptions {
   connection: RuntimeConnection;
   cwd: string;
   model: string;
-  effort?: "low" | "medium" | "high" | undefined;
+  effort?: CliReasoningEffort | undefined;
   sessionId?: string | undefined;
   systemPrompt?: string | undefined;
   standalone?: boolean | undefined;

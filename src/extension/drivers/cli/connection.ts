@@ -101,17 +101,23 @@ export class Connection {
     child.on("error", (error) => this.stop(error));
     child.stdin.on("error", (error) => this.stop(error));
     child.stdout.on("error", (error) => this.stop(error));
-    const marker = "Open the following link to authenticate the ACP server:";
-    let tail = "";
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      debugLog("acp", `[agy acp stderr] ${chunk.trim()}`);
-      if (this.options.allowInteractiveAuthentication) return;
-      const output = tail + chunk;
-      if (output.includes(marker)) {
-        this.stop(new acp.RequestError(-32000, "Authentication required. Run /login to authenticate."));
-      }
-      tail = output.slice(-marker.length);
-    });
+    // stderr can contain OAuth URLs and credentials split across chunks; never log it.
+    if (this.options.allowInteractiveAuthentication) {
+      child.stderr.resume();
+    } else {
+      const marker = "Open the following link to authenticate the ACP server:";
+      let tail = "";
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        const output = tail + chunk;
+        if (output.includes(marker)) {
+          const message = "Authentication required. Run /login to authenticate.";
+          debugLog("acp", message);
+          this.stop(new acp.RequestError(-32000, message));
+          return;
+        }
+        tail = output.slice(-(marker.length - 1));
+      });
+    }
 
     this.sdk = acp.client({ name: "pi-agy-bridge" })
       .onNotification(acp.methods.client.session.update, async ({ params }) => {
