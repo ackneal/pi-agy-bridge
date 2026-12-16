@@ -16,13 +16,19 @@ const registry = JSON.parse(readFileSync(new URL("./registry.json", import.meta.
   distribution: { binary: Record<string, { archive: string; cmd: string; sha256: string; args?: string[] }> };
 };
 
-export function distributionName(release: Pick<Release, "url">): string {
+export function distributionName(release: Pick<Release, "url"> & Partial<Pick<Release, "version">>): string {
   const filename = path.posix.basename(new URL(release.url).pathname);
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\.zip$/.test(filename)) {
+  const match = /^([A-Za-z0-9][A-Za-z0-9._-]*)\.(?:zip|tar\.gz)$/.exec(filename);
+  if (!match) {
     throw new Error(`Unsafe or invalid ACP archive filename '${filename}'.`);
   }
 
-  return filename.slice(0, -".zip".length);
+  const stem = match[1]!;
+  if (release.version && /^\d+\.\d+\.\d+$/.test(release.version) && !stem.includes(release.version)) {
+    return `${stem}-${release.version}`;
+  }
+
+  return stem;
 }
 
 export function resolveRelease(platform: NodeJS.Platform = process.platform, arch: string = process.arch): Release {
@@ -42,7 +48,10 @@ export function resolveRelease(platform: NodeJS.Platform = process.platform, arc
   }
 
   const url = new URL(entry.archive);
-  if (url.protocol !== "https:" || url.hostname !== "dl.google.com" || url.port || url.username || url.password) {
+  const isOfficialHost =
+    url.hostname === "dl.google.com" ||
+    (url.hostname === "storage.googleapis.com" && url.pathname.startsWith("/antigravity-public/"));
+  if (url.protocol !== "https:" || !isOfficialHost || url.port || url.username || url.password) {
     throw new Error("ACP registry archive must use an official HTTPS Google download URL");
   }
   distributionName({ url: entry.archive });

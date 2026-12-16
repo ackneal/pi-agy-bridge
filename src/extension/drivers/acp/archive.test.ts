@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, stat, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { extractArchive } from "./archive.ts";
-import { writeZipFixture, type ZipFixtureEntry } from "./archive-fixture.ts";
+import { writeTarGzFixture, writeZipFixture, type TarFixtureEntry, type ZipFixtureEntry } from "./archive-fixture.ts";
 
 const rejected: { name: string; entries: ZipFixtureEntry[]; error: RegExp }[] = [
   { name: "traversal", entries: [{ name: "../escape" }], error: /invalid relative path|Unsafe archive path/ },
@@ -74,3 +74,38 @@ for (const during of [false, true]) {
     if (during) assert.ok((await stat(path.join(destination, "large"))).size < size);
   });
 }
+
+const tarRejected: { name: string; entries: TarFixtureEntry[]; error: RegExp }[] = [
+  { name: "traversal", entries: [{ name: "../escape" }], error: /Unsafe archive path/ },
+  { name: "absolute path", entries: [{ name: "/escape" }], error: /Unsafe archive path/ },
+  { name: "duplicate file", entries: [{ name: "a", data: "x" }, { name: "a", data: "y" }], error: /Duplicate archive entry/ },
+  { name: "file as parent", entries: [{ name: "a" }, { name: "a/b" }], error: /Conflicting archive entry/ },
+  { name: "symlink", entries: [{ name: "link", typeflag: "2" }], error: /Unsupported archive entry type/ },
+];
+for (const row of tarRejected) {
+  test(`tar.gz extraction rejects ${row.name}`, async (t) => {
+    const temp = await mkdtemp(path.join(os.tmpdir(), "acp-targz-"));
+    t.after(() => rm(temp, { recursive: true, force: true }));
+    const archive = path.join(temp, "test.tar.gz");
+    await writeTarGzFixture(archive, row.entries);
+    await assert.rejects(extractArchive(archive, path.join(temp, "out")), row.error);
+  });
+}
+
+test("tar.gz extraction preserves layout and Unix modes", async (t) => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "acp-targz-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const archive = path.join(temp, "test.tar.gz");
+  const destination = path.join(temp, "out");
+  await writeTarGzFixture(archive, [
+    { name: "app/nested/", mode: 0o750 },
+    { name: "app/", mode: 0o750 },
+    { name: "antigravity", data: "binary", mode: 0o755 },
+    { name: "app/nested/.hidden", data: "ok", mode: 0o640 },
+  ]);
+  await extractArchive(archive, destination);
+  assert.equal(await readFile(path.join(destination, "antigravity"), "utf8"), "binary");
+  assert.equal((await stat(path.join(destination, "antigravity"))).mode & 0o777, 0o755);
+  assert.equal((await stat(path.join(destination, "app/nested/.hidden"))).mode & 0o777, 0o640);
+  assert.equal((await stat(path.join(destination, "app"))).mode & 0o777, 0o750);
+});

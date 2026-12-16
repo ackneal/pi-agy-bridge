@@ -14,7 +14,7 @@ import { Connection } from "./connection.ts";
 import { LiveSession } from "../../session/session.ts";
 import { RuntimeSessionSync } from "../../session/state.ts";
 import { SessionMode, type PrepareDriverInput } from "../types.ts";
-import { writeZipFixture, type ZipFixtureEntry } from "./archive-fixture.ts";
+import { writeTarGzFixture, writeZipFixture, type ZipFixtureEntry } from "./archive-fixture.ts";
 import { ensureInstallation } from "./installation.ts";
 import type { DriverInstallationProgress } from "../types.ts";
 import { distributionName, resolveRelease, type Release } from "./release.ts";
@@ -47,7 +47,7 @@ async function installationFixture(t: TestContext, entries = contents) {
   const archive = path.join(home, "fixture.zip");
   await writeZipFixture(archive, entries);
   const bytes = await fs.readFile(archive);
-  const release = { ...resolveRelease("linux", "x64"), sha256: createHash("sha256").update(bytes).digest("hex"), url: archiveUrl };
+  const release = { ...resolveRelease("linux", "x64"), executable: "agy_acp_server.par", sha256: createHash("sha256").update(bytes).digest("hex"), url: archiveUrl };
   let downloads = 0;
   const fetcher: typeof fetch = async () => {
     downloads++;
@@ -96,7 +96,7 @@ for (const scenario of ["installation", "cache reuse", "missing metadata", "brok
       assert.equal(await fs.readFile(initial.executable, "utf8"), contents[0]!.data);
       assert.equal(await fs.readFile(path.join(finalDirectory, "resources/.data"), "utf8"), contents[3]!.data);
       assert.equal((await fs.stat(path.join(finalDirectory, "localharness_external"))).mode & 0o777, 0o555);
-      assert.deepEqual(initial.args, ["--uid="]);
+      assert.deepEqual(initial.args, [...f.release.args]);
       assert.deepEqual([...new Set(events.map((event) => event.phase))], ["download", "verify", "extract", "validate", "complete"]);
       assert.ok(events.some((event) => event.phase === "download" && event.downloadedBytes === f.bytes.length && event.totalBytes === f.bytes.length));
       assert.equal(f.downloads(), 1);
@@ -443,7 +443,7 @@ describe("ensureInstallation download recovery", () => {
         { name: "localharness_external", data: "companion", mode: 0o100555 },
       ]);
       const bytes = await fs.readFile(archive);
-      const release = { ...resolveRelease(), sha256: createHash("sha256").update(bytes).digest("hex"), url: "https://fixture.invalid/agy-acp-server-1.4.3-linux-x86_64.zip" };
+      const release = { ...resolveRelease(), executable: "agy_acp_server.par", sha256: createHash("sha256").update(bytes).digest("hex"), url: "https://fixture.invalid/agy-acp-server-1.4.3-linux-x86_64.zip" };
       const root = path.join(await fs.realpath(home), "pi-agy-bridge", "acp");
       let entered!: () => void;
       const started = new Promise<void>((resolve) => { entered = resolve; });
@@ -632,4 +632,26 @@ describe("Driver installation resolution integration", () => {
       assert.equal(start.mock.callCount(), 0);
     });
   }
+});
+
+test("ensureInstallation installs single-binary tar.gz distribution without companion executable", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "acp-install-targz-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const archive = path.join(home, "cli_linux_x64.tar.gz");
+  await writeTarGzFixture(archive, [{ name: "antigravity", data: "antigravity-binary\n", mode: 0o755 }]);
+  const bytes = await fs.readFile(archive);
+  const release: Release = {
+    ...resolveRelease("linux", "x64"),
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  };
+
+  const launch = await ensureInstallation({
+    agentHome: home,
+    release,
+    fetch: async () => new Response(bytes, { headers: { "content-length": String(bytes.length) } }),
+  });
+
+  assert.equal(path.basename(launch.executable), "antigravity");
+  assert.deepEqual(launch.args, ["acp", "--process-per-session"]);
+  assert.equal(await fs.readFile(launch.executable, "utf8"), "antigravity-binary\n");
 });

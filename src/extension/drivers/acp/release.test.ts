@@ -29,7 +29,7 @@ test("resolves pinned official ACP releases by platform and architecture", () =>
       platform: `${row.platform}-${row.arch}`,
       url: entry.archive,
       sha256: entry.sha256,
-      executable: "agy_acp_server.par",
+      executable: entry.cmd.replace(/^\.\//, ""),
       args: entry.args ?? [],
     });
     assert.notEqual(release.args, entry.args, "callers must not mutate snapshot arguments");
@@ -85,12 +85,14 @@ test("derives safe distribution names from archive filenames", () => {
     { url: "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.4.3-darwin-x86_64.zip", expected: "agy-acp-server-1.4.3-darwin-x86_64" },
     { url: "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.4.3-linux-arm64.zip", expected: "agy-acp-server-1.4.3-linux-arm64" },
     { url: "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.4.3-linux-x86_64.zip", expected: "agy-acp-server-1.4.3-linux-x86_64" },
+    { url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/darwin-arm/cli_mac_arm64.tar.gz", expected: "cli_mac_arm64" },
+    { url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/darwin-arm/cli_mac_arm64.tar.gz", version: "1.5.29", expected: "cli_mac_arm64-1.5.29" },
     { url: "https://example.test/archive.zip?download=1", expected: "archive" },
     { url: "https://example.test/%2e%2e/escape.zip", expected: "escape" },
   ];
 
   for (const row of cases) {
-    assert.equal(distributionName({ url: row.url }), row.expected);
+    assert.equal(distributionName(row), row.expected);
   }
 });
 

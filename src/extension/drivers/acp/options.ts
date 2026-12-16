@@ -24,6 +24,9 @@ export function detectExecutable(): string | undefined {
     return undefined;
   }
 
+  const antigravity = path.join(directory, "antigravity");
+  if (isExecutableFile(antigravity)) return antigravity;
+
   const executable = path.join(directory, "agy_acp_server.par");
   const helper = path.join(directory, "localharness_external");
   return isExecutableFile(executable) && isExecutableFile(helper) ? executable : undefined;
@@ -43,5 +46,8 @@ export function resolveEffort(model: Model<any>, options: SimpleStreamOptions | 
 export function resolveConnectionOptions(executable?: string): ConnectionOptions {
   if (!executable?.trim()) throw new Error("Antigravity ACP executable not found; retry ACP preparation or set AGY_ACP_DIR");
 
-  return { executable, cwd: prepareDriverCwd("acp"), ...(process.platform === "linux" ? { args: ["--uid="] } : {}) };
+  const args = path.basename(executable) === "antigravity"
+    ? ["acp", "--process-per-session"]
+    : process.platform === "linux" ? ["--uid="] : undefined;
+  return { executable, cwd: prepareDriverCwd("acp"), ...(args ? { args } : {}) };
 }

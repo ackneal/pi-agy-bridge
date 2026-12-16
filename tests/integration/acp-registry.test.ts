@@ -143,7 +143,14 @@ describe("ACP registry validation", () => {
       candidate: withBinaryPatch("linux-x86_64", {
         archive: "https://example.test/agy-acp-server-1.5.0-linux-x86_64.zip",
       }),
-      error: /official dl\.google\.com HTTPS URL/,
+      error: /official Google HTTPS URL/,
+    },
+    {
+      name: "rejects non-antigravity storage.googleapis.com bucket",
+      candidate: withBinaryPatch("linux-x86_64", {
+        archive: "https://storage.googleapis.com/other-bucket/cli_linux_x64.tar.gz",
+      }),
+      error: /official Google HTTPS URL/,
     },
     {
       name: "rejects archive URL with credentials",
@@ -153,11 +160,18 @@ describe("ACP registry validation", () => {
       error: /HTTPS URL without credentials/,
     },
     {
-      name: "rejects non-ZIP archive filename",
+      name: "rejects unsupported archive filename",
       candidate: withBinaryPatch("linux-x86_64", {
-        archive: "https://dl.google.com/agy-extensions/releases/linux/server.tar.gz",
+        archive: "https://dl.google.com/agy-extensions/releases/linux/server.tar",
       }),
-      error: /must be a safe \.zip filename/,
+      error: /must be a safe archive or executable filename/,
+    },
+    {
+      name: "rejects .exe artifact on non-Windows platform",
+      candidate: withBinaryPatch("linux-x86_64", {
+        archive: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29/linux-x64/cli_linux_x64.exe",
+      }),
+      error: /must be a safe archive or executable filename/,
     },
     {
       name: "rejects invalid SHA-256 checksum",
@@ -261,7 +275,7 @@ describe("ACP registry sync", () => {
         new Response(JSON.stringify(withBinaryPatch("darwin-aarch64", { archive: "https://evil.example/a.zip" })), {
           status: 200,
         }),
-      expectedError: /official dl\.google\.com HTTPS URL/,
+      expectedError: /official Google HTTPS URL/,
     },
     {
       name: "rejects invalid SHA-256 and preserves local registry",

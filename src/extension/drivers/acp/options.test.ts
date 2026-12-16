@@ -78,7 +78,7 @@ for (const row of rows) {
         throw new Error("unexpected managed installation");
       });
       assert.equal(driver.detectExecutable(), undefined);
-      await assert.rejects(driver.authentication.probe(new AbortController().signal, () => {}), /AGY_ACP_DIR must be an absolute directory containing executable regular files agy_acp_server\.par and localharness_external/);
+      await assert.rejects(driver.authentication.probe(new AbortController().signal, () => {}), /AGY_ACP_DIR must be an absolute directory containing executable regular file/);
       assert.equal(installs, 0);
     }
   });
@@ -126,3 +126,25 @@ for (const row of connectionRows) {
     assert.deepEqual(resolveConnectionOptions(row.executable), result);
   });
 }
+
+test("detectExecutable and resolveConnectionOptions support antigravity single-binary AGY_ACP_DIR", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "acp-antigravity-dir-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.mock.method(os, "homedir", () => home);
+  const previousAcp = process.env.AGY_ACP_DIR;
+  t.after(() => {
+    if (previousAcp === undefined) delete process.env.AGY_ACP_DIR;
+    else process.env.AGY_ACP_DIR = previousAcp;
+  });
+
+  const override = path.join(home, "custom-acp");
+  fs.mkdirSync(override);
+  const binaryPath = path.join(override, "antigravity");
+  fs.writeFileSync(binaryPath, "not a program\n", { mode: 0o755 });
+  process.env.AGY_ACP_DIR = override;
+
+  assert.equal(detectExecutable(), binaryPath);
+  const conn = resolveConnectionOptions(binaryPath);
+  assert.equal(conn.executable, binaryPath);
+  assert.deepEqual(conn.args, ["acp", "--process-per-session"]);
+});
