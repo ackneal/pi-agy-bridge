@@ -51,8 +51,8 @@ for (const row of [
 
     const args = { absolute_path: "/synthetic/output.txt" };
     const reason = row.name === "tracking overflow" ? "notification-limit" as const : undefined;
-    const expected = row.repeated ? [
-      "Antigravity CLI: Unverified tool activity — read_file (status: failed). (3)",
+    const immediate = row.repeated ? [
+      "Antigravity CLI: Unverified tool activity — read_file (status: failed).",
       "Antigravity CLI: Unverified tool activity — read_file (status: pending).",
       "Antigravity CLI: Unverified tool activity — write_file (status: failed).",
     ] : [reason
@@ -60,6 +60,7 @@ for (const row of [
       : "Antigravity ACP: Unverified tool activity — view_file (status: failed)."];
     if (row.repeated) {
       dispatch({ type: "tool-warning", name: "read_file", args, status: "failed" });
+      assert.deepEqual(onWarning.mock.calls.map(({ arguments: [message] }) => message), [immediate[0]]);
       dispatch({ type: "tool-warning", name: "read_file", args, status: "pending" });
       dispatch({ type: "tool-warning", name: "read_file", args: {}, status: "failed" });
       dispatch({ type: "tool-warning", name: "write_file", args, status: "failed" });
@@ -69,13 +70,14 @@ for (const row of [
     }
 
     assert.equal(adapter.isCompleted(), row.handoff);
-    assert.equal(onWarning.mock.callCount(), row.handoff || reason ? 1 : 0);
+    assert.deepEqual(onWarning.mock.calls.map(({ arguments: [message] }) => message), immediate);
     if (!row.handoff) {
       dispatch({ type: "text-delta", delta: "still working" });
       assert.ok(adapter.message.content.some((part) => part.type === "text" && part.text === "still working"));
       dispatch({ type: "complete", reason: "stop", resumable: true });
     }
 
+    const expected = row.repeated ? [...immediate, `${immediate[0]} (3 total)`] : immediate;
     assert.deepEqual(onWarning.mock.calls.map(({ arguments: [message] }) => message), expected);
     assert.equal(session.activeProcess, proc);
     assert.equal(session.activeMcpServer, mcpServer);

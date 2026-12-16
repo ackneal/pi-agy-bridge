@@ -142,7 +142,7 @@ export class Turn {
 
   private flushToolWarnings(): void {
     for (const [message, count] of this.toolWarnings) {
-      this.displayToolWarning(count > 1 ? `${message} (${count})` : message);
+      if (count > 1) this.displayToolWarning(`${message} (${count} total)`);
     }
     this.toolWarnings.clear();
   }
@@ -153,12 +153,13 @@ export class Turn {
       if (!this.options.onWarning) return;
 
       const message = formatToolWarning(this.runtime!.proc.driver, event.name, event.args, event.status, event.reason);
-      // The tracking limit and warnings during Pi tool execution cannot wait for this stream to end.
-      if (event.reason === "notification-limit" || this.options.adapter.isCompleted()) {
-        this.displayToolWarning(message);
-      } else {
-        this.toolWarnings.set(message, (this.toolWarnings.get(message) ?? 0) + 1);
+      if (event.reason !== "notification-limit" && !this.options.adapter.isCompleted()) {
+        const count = this.toolWarnings.get(message) ?? 0;
+        this.toolWarnings.set(message, count + 1);
+        if (count > 0) return;
       }
+
+      this.displayToolWarning(message);
       return;
     }
 
