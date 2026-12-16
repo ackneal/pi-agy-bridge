@@ -40,7 +40,7 @@ function makeRegistryVersion(version: string, shaPrefix = "a"): AcpRegistry {
         {
           ...entry,
           archive: updatedArchive === entry.archive
-            ? `https://dl.google.com/agy-extensions/releases/test/agy-acp-server-${version}-${platform}.zip`
+            ? `https://storage.googleapis.com/antigravity-public/antigravity-cli/${version}/test/${platform}.tar.gz`
             : updatedArchive,
           sha256: hex,
         },
@@ -162,7 +162,7 @@ describe("ACP registry validation", () => {
     {
       name: "rejects unsupported archive filename",
       candidate: withBinaryPatch("linux-x86_64", {
-        archive: "https://dl.google.com/agy-extensions/releases/linux/server.tar",
+        archive: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29/linux-x64/server.tar",
       }),
       error: /must be a safe archive or executable filename/,
     },

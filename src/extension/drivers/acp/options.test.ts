@@ -7,7 +7,7 @@ import { Driver } from "./driver.ts";
 import { detectExecutable, resolveConnectionOptions } from "./options.ts";
 
 type FileKind = "executable" | "plain" | "directory" | "missing" | "symlink" | "broken" | "loop";
-const rows: { name: string; directory?: string; server?: FileKind; helper?: FileKind; valid?: boolean }[] = [
+const rows: { name: string; directory?: string; server?: FileKind; valid?: boolean }[] = [
   { name: "valid absolute distribution", valid: true },
   { name: "absolute directory with spaces", directory: "with spaces", valid: true },
   { name: "missing directory", directory: "missing" },
@@ -18,13 +18,8 @@ const rows: { name: string; directory?: string; server?: FileKind; helper?: File
   { name: "missing server", server: "missing" },
   { name: "nonexecutable server", server: "plain" },
   { name: "directory server", server: "directory" },
-  { name: "missing helper", helper: "missing" },
-  { name: "nonexecutable helper", helper: "plain" },
-  { name: "directory helper", helper: "directory" },
   { name: "server symlink", server: "symlink", valid: true },
-  { name: "helper symlink", helper: "symlink", valid: true },
   { name: "broken server symlink", server: "broken" },
-  { name: "broken helper symlink", helper: "broken" },
   { name: "filesystem error", server: "loop" },
   { name: "empty", directory: "" },
   { name: "blank", directory: "  " },
@@ -44,7 +39,7 @@ for (const row of rows) {
 
     const directory = path.join(root, row.directory === "with spaces" ? "with spaces" : "distribution");
     fs.mkdirSync(directory);
-    for (const [name, kind] of [["agy_acp_server.par", row.server ?? "executable"], ["localharness_external", row.helper ?? "executable"]] as const) {
+    for (const [name, kind] of [["antigravity", row.server ?? "executable"]] as const) {
       const filepath = path.join(directory, name);
       if (kind === "missing") continue;
       if (kind === "directory") fs.mkdirSync(filepath);
@@ -69,7 +64,7 @@ for (const row of rows) {
     if (override === undefined) delete process.env.AGY_ACP_DIR;
     else process.env.AGY_ACP_DIR = override;
 
-    assert.equal(detectExecutable(), row.valid ? path.join(directory, "agy_acp_server.par") : undefined);
+    assert.equal(detectExecutable(), row.valid ? path.join(directory, "antigravity") : undefined);
 
     if (!row.valid && override?.trim() && (process.platform === "linux" || process.platform === "darwin")) {
       let installs = 0;
@@ -120,7 +115,7 @@ for (const row of connectionRows) {
     const result = resolveConnectionOptions(row.executable);
 
     const root = override === "~/custom" ? path.join(home, "custom") : override || path.join(home, ".gemini");
-    assert.deepEqual(result, { executable: row.executable, cwd: path.join(root, "antigravity-acp"), ...(process.platform === "linux" ? { args: ["--uid="] } : {}) });
+    assert.deepEqual(result, { executable: row.executable, cwd: path.join(root, "antigravity-acp"), args: ["acp", "--process-per-session"] });
     assert.notEqual(result.cwd, process.cwd());
     assert.ok(fs.statSync(result.cwd).isDirectory());
     assert.deepEqual(resolveConnectionOptions(row.executable), result);

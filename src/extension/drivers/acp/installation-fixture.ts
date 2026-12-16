@@ -13,7 +13,7 @@ const send = (type: string) => process.send?.({ type });
 if (options.mode === "repair-file" || options.mode === "repair-manifest") {
   const rename = fsp.rename;
   fsp.rename = async (source, destination) => {
-    const stop = path.basename(String(source)) === (options.mode === "repair-file" ? "agy_acp_server.par" : ".pi-agy-installation.json");
+    const stop = path.basename(String(source)) === (options.mode === "repair-file" ? "antigravity" : ".pi-agy-installation.json");
     if (stop && options.mode === "repair-manifest") {
       process.channel?.ref();
       send("paused");

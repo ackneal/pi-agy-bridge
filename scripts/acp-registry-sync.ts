@@ -90,16 +90,13 @@ function validateBinaryEntry(platform: string, candidate: unknown): AcpRegistryB
   }
 
   const archiveUrl = assertHttpsUrl(candidate.archive, `distribution.binary.${platform}.archive`);
-  const isOfficialHost =
-    archiveUrl.hostname === "dl.google.com" ||
-    (archiveUrl.hostname === "storage.googleapis.com" && archiveUrl.pathname.startsWith("/antigravity-public/"));
-  if (!isOfficialHost || archiveUrl.port) {
+  if (archiveUrl.hostname !== "storage.googleapis.com" || !archiveUrl.pathname.startsWith("/antigravity-public/") || archiveUrl.port) {
     throw new Error(`Invalid ACP registry: platform '${platform}' archive must use an official Google HTTPS URL.`);
   }
   const filename = path.posix.basename(archiveUrl.pathname);
   const allowedPattern = platform.startsWith("windows-")
-    ? /^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:zip|tar\.gz|exe)$/
-    : /^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:zip|tar\.gz)$/;
+    ? /^[A-Za-z0-9][A-Za-z0-9._-]*\.exe$/
+    : /^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$/;
   if (!allowedPattern.test(filename)) {
     throw new Error(`Invalid ACP registry: platform '${platform}' archive filename '${filename}' must be a safe archive or executable filename.`);
   }

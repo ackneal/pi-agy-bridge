@@ -13,8 +13,7 @@ export function useExecutable(t: TestContext, executable: string | undefined): v
   });
 
   if (directory && executable !== undefined) {
-    fs.symlinkSync(path.resolve(executable), path.join(directory, "agy_acp_server.par"));
-    fs.writeFileSync(path.join(directory, "localharness_external"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    fs.symlinkSync(path.resolve(executable), path.join(directory, "antigravity"));
     process.env.AGY_ACP_DIR = directory;
   } else {
     delete process.env.AGY_ACP_DIR;

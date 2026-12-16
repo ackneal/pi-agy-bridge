@@ -14,23 +14,22 @@ import { Connection } from "./connection.ts";
 import { LiveSession } from "../../session/session.ts";
 import { RuntimeSessionSync } from "../../session/state.ts";
 import { SessionMode, type PrepareDriverInput } from "../types.ts";
-import { writeTarGzFixture, writeZipFixture, type ZipFixtureEntry } from "./archive-fixture.ts";
+import { writeTarGzFixture, type TarFixtureEntry } from "./archive-fixture.ts";
 import { ensureInstallation } from "./installation.ts";
 import type { DriverInstallationProgress } from "../types.ts";
 import { distributionName, resolveRelease, type Release } from "./release.ts";
 
-const contents: ZipFixtureEntry[] = [
-  { name: "agy_acp_server.par", data: "not a real ACP executable\n", mode: 0o100755 },
-  { name: "localharness_external", data: "companion executable\n", mode: 0o100555 },
-  { name: "resources/", mode: 0o040755 },
+const contents: TarFixtureEntry[] = [
+  { name: "antigravity", data: "not a real ACP executable\n", mode: 0o755 },
+  { name: "resources/", mode: 0o755 },
   { name: "resources/.data", data: "preserve complete distribution" },
 ];
-const archiveUrl = "https://fixture.invalid/agy-acp-server-1.4.3-linux-x86_64.zip";
-const readOnlyDirectoryContents: ZipFixtureEntry[] = [
+const archiveUrl = "https://fixture.invalid/cli_linux_x64.tar.gz";
+const readOnlyDirectoryContents: TarFixtureEntry[] = [
   ...contents,
-  { name: "resources/nested/", mode: 0o040555 },
-  { name: "resources/nested/data", data: "nested read-only data", mode: 0o100444 },
-].map((entry) => entry.name === "resources/" ? { ...entry, mode: 0o040555 } : entry.name === "resources/.data" ? { ...entry, mode: 0o100444 } : entry);
+  { name: "resources/nested/", mode: 0o555 },
+  { name: "resources/nested/data", data: "nested read-only data", mode: 0o444 },
+].map((entry) => entry.name === "resources/" ? { ...entry, mode: 0o555 } : entry.name === "resources/.data" ? { ...entry, mode: 0o444 } : entry);
 
 async function installationFixture(t: TestContext, entries = contents) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "acp-install-"));
@@ -44,10 +43,10 @@ async function installationFixture(t: TestContext, entries = contents) {
     await makeWritable(home);
     await fs.rm(home, { recursive: true, force: true });
   });
-  const archive = path.join(home, "fixture.zip");
-  await writeZipFixture(archive, entries);
+  const archive = path.join(home, "fixture.tar.gz");
+  await writeTarGzFixture(archive, entries);
   const bytes = await fs.readFile(archive);
-  const release = { ...resolveRelease("linux", "x64"), executable: "agy_acp_server.par", sha256: createHash("sha256").update(bytes).digest("hex"), url: archiveUrl };
+  const release = { ...resolveRelease("linux", "x64"), sha256: createHash("sha256").update(bytes).digest("hex"), url: archiveUrl };
   let downloads = 0;
   const fetcher: typeof fetch = async () => {
     downloads++;
@@ -84,7 +83,7 @@ async function launchInstallerProcess(home: string, release: Release, archivePat
   return { child, result, downloading, streaming, paused };
 }
 
-for (const scenario of ["installation", "cache reuse", "missing metadata", "broken metadata", "modified file", "missing companion", "lost permission", "lost directory permission", "partial published directory", "empty published directory", "partial staging"] as const) {
+for (const scenario of ["installation", "cache reuse", "missing metadata", "broken metadata", "modified file", "lost permission", "lost directory permission", "partial published directory", "empty published directory", "partial staging"] as const) {
   test(`ensureInstallation installs, reuses or repairs the stable distribution: ${scenario}`, async (t) => {
     const f = await installationFixture(t);
     const events: DriverInstallationProgress[] = [];
@@ -94,8 +93,7 @@ for (const scenario of ["installation", "cache reuse", "missing metadata", "brok
     assert.equal(path.dirname(initial.executable), finalDirectory);
     if (scenario === "installation") {
       assert.equal(await fs.readFile(initial.executable, "utf8"), contents[0]!.data);
-      assert.equal(await fs.readFile(path.join(finalDirectory, "resources/.data"), "utf8"), contents[3]!.data);
-      assert.equal((await fs.stat(path.join(finalDirectory, "localharness_external"))).mode & 0o777, 0o555);
+      assert.equal(await fs.readFile(path.join(finalDirectory, "resources/.data"), "utf8"), contents[2]!.data);
       assert.deepEqual(initial.args, [...f.release.args]);
       assert.deepEqual([...new Set(events.map((event) => event.phase))], ["download", "verify", "extract", "validate", "complete"]);
       assert.ok(events.some((event) => event.phase === "download" && event.downloadedBytes === f.bytes.length && event.totalBytes === f.bytes.length));
@@ -109,7 +107,6 @@ for (const scenario of ["installation", "cache reuse", "missing metadata", "brok
     if (scenario === "missing metadata") await fs.rm(path.join(finalDirectory, ".pi-agy-installation.json"));
     if (scenario === "broken metadata") await fs.writeFile(path.join(finalDirectory, ".pi-agy-installation.json"), "not json");
     if (scenario === "modified file") await fs.writeFile(initial.executable, "corrupted binary\n");
-    if (scenario === "missing companion") await fs.rm(path.join(finalDirectory, "localharness_external"));
     if (scenario === "lost permission") await fs.chmod(initial.executable, 0o644);
     if (scenario === "lost directory permission") await fs.chmod(path.join(finalDirectory, "resources"), 0o700);
     if (scenario === "empty published directory") {
@@ -118,9 +115,9 @@ for (const scenario of ["installation", "cache reuse", "missing metadata", "brok
     if (scenario === "partial staging" || scenario === "partial published directory") {
       const directory = scenario === "partial staging" ? path.join(f.root, ".staging-abandoned") : finalDirectory;
       await fs.mkdir(directory, { recursive: true });
-      await fs.writeFile(path.join(directory, "agy_acp_server.par"), "partial download");
+      await fs.writeFile(path.join(directory, "antigravity"), "partial download");
     }
-    const repair = ["modified file", "missing companion", "lost permission", "lost directory permission", "missing metadata", "broken metadata", "partial published directory", "empty published directory"].includes(scenario);
+    const repair = ["modified file", "lost permission", "lost directory permission", "missing metadata", "broken metadata", "partial published directory", "empty published directory"].includes(scenario);
     const fetcher: typeof fetch = repair ? f.fetcher : async () => { throw new Error("Network must not be used"); };
     const recovered = await ensureInstallation({ agentHome: f.home, release: f.release, fetch: fetcher });
 
@@ -128,7 +125,6 @@ for (const scenario of ["installation", "cache reuse", "missing metadata", "brok
     assert.equal(f.downloads(), repair ? 2 : 1);
     assert.equal(recovered.executable, initial.executable);
     assert.equal((await fs.stat(finalDirectory)).ino, inode);
-    assert.ok((await fs.stat(path.join(finalDirectory, "localharness_external"))).mode & 0o111);
     assert.equal((await fs.stat(path.join(finalDirectory, "resources"))).mode & 0o777, 0o755);
   });
 }
@@ -136,7 +132,7 @@ for (const scenario of ["installation", "cache reuse", "missing metadata", "brok
 for (const scenario of ["install", "repair", "missing launcher"] as const) {
   test(`ACP registry-selected launcher: ${scenario}`, async (t) => {
     const entries = scenario === "missing launcher" ? contents : contents.map((entry) =>
-      entry.name === "agy_acp_server.par" ? { ...entry, name: "registry-launcher" } : entry);
+      entry.name === "antigravity" ? { ...entry, name: "registry-launcher" } : entry);
     const f = await installationFixture(t, entries);
     const release = { ...f.release, executable: "registry-launcher" };
 
@@ -181,7 +177,7 @@ for (const scenario of ["damaged executable", "missing nested file", "damaged ne
       await assert.rejects(ensureInstallation({ agentHome: f.home, release: f.release, fetch: f.fetcher }), /read-only directory/);
       assert.equal((await fs.stat(resources)).mode & 0o777, 0o555);
       assert.equal((await fs.stat(nestedDirectory)).mode & 0o777, 0o555);
-      assert.equal(await fs.readFile(path.join(resources, ".data"), "utf8"), contents[3]!.data);
+      assert.equal(await fs.readFile(path.join(resources, ".data"), "utf8"), contents[2]!.data);
       if (scenario === "missing nested file") await assert.rejects(fs.access(nested), { code: "ENOENT" });
       else assert.equal(await fs.readFile(nested, "utf8"), "damaged nested data");
       assert.deepEqual(await fs.readdir(f.root), [distributionName(f.release)]);
@@ -207,16 +203,16 @@ for (const scenario of ["damaged executable", "missing nested file", "damaged ne
   });
 }
 
-for (const scenario of ["checksum mismatch", "invalid ZIP", "missing required file", "non-executable companion", "HTTP failure", "root symlink"] as const) {
+for (const scenario of ["checksum mismatch", "invalid tar.gz", "missing required file", "non-executable launcher", "HTTP failure", "root symlink"] as const) {
   test(`ACP installation failure: ${scenario}`, async (t) => {
-    const entries = scenario === "missing required file" ? contents.slice(0, 1) : scenario === "non-executable companion" ? contents.map((entry) => entry.name === "localharness_external" ? { ...entry, mode: 0o100644 } : entry) : contents;
+    const entries = scenario === "missing required file" ? contents.slice(1) : scenario === "non-executable launcher" ? contents.map((entry) => entry.name === "antigravity" ? { ...entry, mode: 0o644 } : entry) : contents;
     const f = await installationFixture(t, entries);
     let release = f.release;
     let fetcher = f.fetcher;
-    const expected = { "checksum mismatch": /SHA-256 mismatch.*expected/s, "invalid ZIP": /end of central directory|signature|zipfile|not found/i, "missing required file": /missing required executable localharness_external/, "non-executable companion": /missing required executable localharness_external/, "HTTP failure": /HTTP 503/, "root symlink": /not a symlink/ }[scenario];
+    const expected = { "checksum mismatch": /SHA-256 mismatch.*expected/s, "invalid tar.gz": /incorrect header check|unexpected end|checksum|not found/i, "missing required file": /missing required executable antigravity/, "non-executable launcher": /missing required executable antigravity/, "HTTP failure": /HTTP 503/, "root symlink": /not a symlink/ }[scenario];
     if (scenario === "checksum mismatch") release = { ...release, sha256: "0".repeat(64) };
-    if (scenario === "invalid ZIP") {
-      const bytes = Buffer.from("this archive has a correct hash but is not ZIP");
+    if (scenario === "invalid tar.gz") {
+      const bytes = Buffer.from("this archive has a correct hash but is not tar.gz");
       release = { ...release, sha256: createHash("sha256").update(bytes).digest("hex") };
       fetcher = async () => new Response(bytes);
     }
@@ -232,8 +228,8 @@ for (const scenario of ["checksum mismatch", "invalid ZIP", "missing required fi
     assert.equal(events.at(-1)?.phase, "error");
     if (scenario === "checksum mismatch") assert.ok(!events.some((event) => event.phase === "extract"));
     if (scenario !== "root symlink") {
-      const goodArchive = path.join(f.home, "good.zip");
-      await writeZipFixture(goodArchive, contents);
+      const goodArchive = path.join(f.home, "good.tar.gz");
+      await writeTarGzFixture(goodArchive, contents);
       const goodBytes = await fs.readFile(goodArchive);
       const goodRelease = { ...f.release, sha256: createHash("sha256").update(goodBytes).digest("hex") };
       const recovered = await ensureInstallation({ agentHome: f.home, release: goodRelease, fetch: async () => new Response(goodBytes) });
@@ -250,7 +246,7 @@ test("publication corruption is rejected and repaired on the next call", async (
     await originalRename(source, destination);
     if (!mutated && path.basename(String(source)) === "distribution") {
       mutated = true;
-      await fs.writeFile(path.join(String(destination), "agy_acp_server.par"), "corrupted after publication");
+      await fs.writeFile(path.join(String(destination), "antigravity"), "corrupted after publication");
     }
   };
   try {
@@ -298,8 +294,8 @@ for (const scenario of ["different pin", "unexpected file"] as const) {
     let release = f.release;
     let fetcher = f.fetcher;
     if (scenario === "different pin") {
-      const archive = path.join(f.home, "changed.zip");
-      await writeZipFixture(archive, contents.map((entry) => entry.name === "agy_acp_server.par" ? { ...entry, data: "different release bytes" } : entry));
+      const archive = path.join(f.home, "changed.tar.gz");
+      await writeTarGzFixture(archive, contents.map((entry) => entry.name === "antigravity" ? { ...entry, data: "different release bytes" } : entry));
       const bytes = await fs.readFile(archive);
       release = { ...release, sha256: createHash("sha256").update(bytes).digest("hex") };
       fetcher = async () => new Response(bytes);
@@ -326,23 +322,23 @@ for (const row of [
     const finalDirectory = path.join(f.root, distributionName(f.release));
     if (row.repair) {
       const first = await ensureInstallation({ agentHome: f.home, release: f.release, fetch: f.fetcher });
-      await fs.rm(path.join(finalDirectory, "localharness_external"));
+      await fs.writeFile(path.join(finalDirectory, "antigravity"), "damaged");
       assert.equal(path.dirname(first.executable), finalDirectory);
     }
     const inode = row.repair ? (await fs.stat(finalDirectory)).ino : undefined;
     const release = f.release;
-    const runs = await Promise.all([launchInstallerProcess(f.home, release, path.join(f.home, "fixture.zip"), "barrier"), launchInstallerProcess(f.home, release, path.join(f.home, "fixture.zip"), "barrier")]);
+    const runs = await Promise.all([launchInstallerProcess(f.home, release, path.join(f.home, "fixture.tar.gz"), "barrier"), launchInstallerProcess(f.home, release, path.join(f.home, "fixture.tar.gz"), "barrier")]);
     t.after(() => { for (const run of runs) run.child.kill("SIGKILL"); });
     await Promise.all(runs.map((run) => Promise.race([run.downloading, run.result.then(() => { throw new Error("Installer did not reach download barrier"); })])));
     for (const run of runs) run.child.send("continue");
     const launches = await Promise.all(runs.map((run) => run.result));
     if (inode !== undefined) assert.equal((await fs.stat(finalDirectory)).ino, inode);
     assert.equal(launches[0]!.executable, launches[1]!.executable);
-    assert.equal(launches[0]!.executable, path.join(finalDirectory, "agy_acp_server.par"));
+    assert.equal(launches[0]!.executable, path.join(finalDirectory, "antigravity"));
     assert.deepEqual(await fs.readdir(f.root), [distributionName(release)]);
     assert.equal((await fs.stat(path.join(finalDirectory, "resources"))).mode & 0o777, row.readOnly ? 0o555 : 0o755);
-    assert.equal(await fs.readFile(path.join(finalDirectory, "resources/.data"), "utf8"), contents[3]!.data);
-    const offline = await launchInstallerProcess(f.home, release, path.join(f.home, "fixture.zip"), "offline");
+    assert.equal(await fs.readFile(path.join(finalDirectory, "resources/.data"), "utf8"), contents[2]!.data);
+    const offline = await launchInstallerProcess(f.home, release, path.join(f.home, "fixture.tar.gz"), "offline");
     assert.equal((await offline.result).executable, launches[0]!.executable);
   });
 }
@@ -352,7 +348,7 @@ test("an interrupted repair preserves the intact resources of a read-only archiv
   const initial = await ensureInstallation({ agentHome: f.home, release: f.release, fetch: f.fetcher });
   await fs.writeFile(initial.executable, "damaged executable");
 
-  const repair = await launchInstallerProcess(f.home, f.release, path.join(f.home, "fixture.zip"), "repair-file");
+  const repair = await launchInstallerProcess(f.home, f.release, path.join(f.home, "fixture.tar.gz"), "repair-file");
   t.after(() => repair.child.kill("SIGKILL"));
   const killed = assert.rejects(repair.result, /SIGKILL/);
   await Promise.race([repair.paused, repair.result.then(() => { throw new Error("Repair did not pause after replacing the damaged file"); })]);
@@ -361,54 +357,52 @@ test("an interrupted repair preserves the intact resources of a read-only archiv
   try {
     assert.equal((await fs.stat(path.join(directory, "resources"))).mode & 0o777, 0o555);
     assert.equal(await fs.readFile(path.join(directory, "resources/nested/data"), "utf8"), "nested read-only data");
-    const probe = await launchInstallerProcess(f.home, f.release, path.join(f.home, "fixture.zip"), "offline");
+    const probe = await launchInstallerProcess(f.home, f.release, path.join(f.home, "fixture.tar.gz"), "offline");
     assert.equal((await probe.result).executable, initial.executable);
   } finally {
     repair.child.kill("SIGKILL");
     await killed;
   }
-  const next = await launchInstallerProcess(f.home, f.release, path.join(f.home, "fixture.zip"), "offline");
+  const next = await launchInstallerProcess(f.home, f.release, path.join(f.home, "fixture.tar.gz"), "offline");
   assert.equal((await next.result).executable, initial.executable);
 });
 
 for (const mode of ["repair-file", "repair-manifest"] as const) {
   test(`a third Pi process validates an interrupted same-pin repair: ${mode}`, async (t) => {
-    const f = await installationFixture(t, readOnlyDirectoryContents);
+    const f = await installationFixture(t, mode === "repair-file" ? contents : readOnlyDirectoryContents);
     const initial = await ensureInstallation({ agentHome: f.home, release: f.release, fetch: f.fetcher });
     const directory = path.dirname(initial.executable);
     const manifest = path.join(directory, ".pi-agy-installation.json");
     const manifestInode = (await fs.stat(manifest)).ino;
     await fs.writeFile(initial.executable, "damaged executable");
-    await fs.rm(path.join(directory, "localharness_external"));
+    if (mode === "repair-file") await fs.rm(path.join(directory, "resources/.data"));
 
-    const repair = await launchInstallerProcess(f.home, f.release, path.join(f.home, "fixture.zip"), mode);
+    const repair = await launchInstallerProcess(f.home, f.release, path.join(f.home, "fixture.tar.gz"), mode);
     t.after(() => repair.child.kill("SIGKILL"));
     const killed = assert.rejects(repair.result, /SIGKILL/);
     await Promise.race([repair.paused, repair.result.then(() => { throw new Error("Repair did not pause during publication"); })]);
     assert.equal((await fs.stat(manifest)).ino, manifestInode, "the old manifest is still published");
     assert.equal(await fs.readFile(initial.executable, "utf8"), contents[0]!.data);
 
-    const probe = await launchInstallerProcess(f.home, f.release, path.join(f.home, "fixture.zip"), "offline");
+    const probe = await launchInstallerProcess(f.home, f.release, path.join(f.home, "fixture.tar.gz"), "offline");
     if (mode === "repair-file") {
       await assert.rejects(probe.result, /Unexpected fetch in offline fixture/);
-      await assert.rejects(fs.access(path.join(directory, "localharness_external")), { code: "ENOENT" });
     } else {
       assert.equal((await probe.result).executable, initial.executable);
-      assert.equal(await fs.readFile(path.join(directory, "localharness_external"), "utf8"), contents[1]!.data);
     }
 
     repair.child.kill("SIGKILL");
     await killed;
-    const next = await launchInstallerProcess(f.home, f.release, path.join(f.home, "fixture.zip"), mode === "repair-manifest" ? "offline" : undefined);
+    const next = await launchInstallerProcess(f.home, f.release, path.join(f.home, "fixture.tar.gz"), mode === "repair-manifest" ? "offline" : undefined);
     assert.equal((await next.result).executable, initial.executable);
-    assert.equal(await fs.readFile(path.join(directory, "resources/.data"), "utf8"), contents[3]!.data);
+    assert.equal(await fs.readFile(path.join(directory, "resources/.data"), "utf8"), contents[2]!.data);
   });
 }
 
 test("a killed installer leaves no published partial install and the next Pi process recovers", async (t) => {
   const f = await installationFixture(t);
   const release = f.release;
-  const archivePath = path.join(f.home, "fixture.zip");
+  const archivePath = path.join(f.home, "fixture.tar.gz");
   const interrupted = await launchInstallerProcess(f.home, release, archivePath, "partial");
   const rejected = assert.rejects(interrupted.result, /SIGKILL/);
   t.after(() => interrupted.child.kill("SIGKILL"));
@@ -418,7 +412,7 @@ test("a killed installer leaves no published partial install and the next Pi pro
   while (!written && Date.now() < deadline) {
     for (const name of await fs.readdir(f.root)) {
       if (!name.startsWith(".staging-")) continue;
-      const file = await fs.stat(path.join(f.root, name, "archive.zip")).catch(() => undefined);
+      const file = await fs.stat(path.join(f.root, name, "archive.tar.gz")).catch(() => undefined);
       if (file && file.size > 0) written = true;
     }
     if (!written) await delay(5);
@@ -437,13 +431,12 @@ describe("ensureInstallation download recovery", () => {
     test(`ACP download recovery: ${scenario}`, async (t) => {
       const home = await fs.mkdtemp(path.join(os.tmpdir(), "acp-download-"));
       t.after(() => fs.rm(home, { recursive: true, force: true }));
-      const archive = path.join(home, "fixture.zip");
-      await writeZipFixture(archive, [
-        { name: "agy_acp_server.par", data: "fixture", mode: 0o100755 },
-        { name: "localharness_external", data: "companion", mode: 0o100555 },
+      const archive = path.join(home, "fixture.tar.gz");
+      await writeTarGzFixture(archive, [
+        { name: "antigravity", data: "fixture", mode: 0o755 },
       ]);
       const bytes = await fs.readFile(archive);
-      const release = { ...resolveRelease(), executable: "agy_acp_server.par", sha256: createHash("sha256").update(bytes).digest("hex"), url: "https://fixture.invalid/agy-acp-server-1.4.3-linux-x86_64.zip" };
+      const release = { ...resolveRelease(), sha256: createHash("sha256").update(bytes).digest("hex"), url: "https://fixture.invalid/cli_linux_x64.tar.gz" };
       const root = path.join(await fs.realpath(home), "pi-agy-bridge", "acp");
       let entered!: () => void;
       const started = new Promise<void>((resolve) => { entered = resolve; });
@@ -555,16 +548,13 @@ describe("Driver installation resolution integration", () => {
     });
   }
 
-  for (const kind of ["missing", "empty-directory", "file", "missing-helper", "non-executable"] as const) {
+  for (const kind of ["missing", "empty-directory", "file", "non-executable"] as const) {
     test(`invalid ${kind} AGY_ACP_DIR never triggers a managed download`, async (t) => {
       const home = await isolate(t);
       const override = path.join(home, "override");
       if (kind === "file") await fs.writeFile(override, "not a directory");
-      if (kind === "empty-directory" || kind === "missing-helper" || kind === "non-executable") await fs.mkdir(override);
-      if (kind === "missing-helper" || kind === "non-executable") {
-        await fs.writeFile(path.join(override, "agy_acp_server.par"), "fixture", { mode: 0o700 });
-      }
-      if (kind === "non-executable") await fs.writeFile(path.join(override, "localharness_external"), "fixture", { mode: 0o600 });
+      if (kind === "empty-directory" || kind === "non-executable") await fs.mkdir(override);
+      if (kind === "non-executable") await fs.writeFile(path.join(override, "antigravity"), "fixture", { mode: 0o600 });
       process.env.AGY_ACP_DIR = override;
       let resolutions = 0;
       const driver = new Driver(async () => { resolutions++; throw new Error("Unexpected managed download"); });
@@ -578,9 +568,7 @@ describe("Driver installation resolution integration", () => {
     const home = await isolate(t);
     process.env.AGY_ACP_DIR = path.join(home, "custom");
     await fs.mkdir(process.env.AGY_ACP_DIR);
-    for (const name of ["agy_acp_server.par", "localharness_external"]) {
-      await fs.writeFile(path.join(process.env.AGY_ACP_DIR, name), "not a real ACP server", { mode: 0o700 });
-    }
+    await fs.writeFile(path.join(process.env.AGY_ACP_DIR, "antigravity"), "not a real ACP server", { mode: 0o700 });
     let resolutions = 0;
     const driver = new Driver(async () => { resolutions++; throw new Error("Unexpected managed download"); });
     const stopped = new Error("Reached explicit ACP connection");
@@ -613,7 +601,7 @@ describe("Driver installation resolution integration", () => {
       await fs.mkdir(directory, { recursive: true });
       const data = "synthetic executable, never launched";
       const files = [];
-      for (const name of ["agy_acp_server.par", "localharness_external"]) {
+      for (const name of ["antigravity"]) {
         await fs.writeFile(path.join(directory, name), data, { mode: 0o700 });
         files.push({ path: name, type: "file", mode: 0o700, size: Buffer.byteLength(data), sha256: createHash("sha256").update(data).digest("hex") });
       }
@@ -632,26 +620,4 @@ describe("Driver installation resolution integration", () => {
       assert.equal(start.mock.callCount(), 0);
     });
   }
-});
-
-test("ensureInstallation installs single-binary tar.gz distribution without companion executable", async (t) => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "acp-install-targz-"));
-  t.after(() => fs.rm(home, { recursive: true, force: true }));
-  const archive = path.join(home, "cli_linux_x64.tar.gz");
-  await writeTarGzFixture(archive, [{ name: "antigravity", data: "antigravity-binary\n", mode: 0o755 }]);
-  const bytes = await fs.readFile(archive);
-  const release: Release = {
-    ...resolveRelease("linux", "x64"),
-    sha256: createHash("sha256").update(bytes).digest("hex"),
-  };
-
-  const launch = await ensureInstallation({
-    agentHome: home,
-    release,
-    fetch: async () => new Response(bytes, { headers: { "content-length": String(bytes.length) } }),
-  });
-
-  assert.equal(path.basename(launch.executable), "antigravity");
-  assert.deepEqual(launch.args, ["acp", "--process-per-session"]);
-  assert.equal(await fs.readFile(launch.executable, "utf8"), "antigravity-binary\n");
 });

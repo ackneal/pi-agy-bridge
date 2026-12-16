@@ -59,7 +59,7 @@ for (const row of [
   { name: "rejects external host", snapshot: withEntry({ ...binary, archive: "https://example.test/server.zip" }), error: /official HTTPS Google/ },
   { name: "rejects HTTP", snapshot: withEntry({ ...binary, archive: binary.archive.replace("https:", "http:") }), error: /official HTTPS Google/ },
   { name: "rejects URL credentials", snapshot: withEntry({ ...binary, archive: binary.archive.replace("https://", "https://user:pass@") }), error: /official HTTPS Google/ },
-  { name: "rejects non-ZIP archive", snapshot: withEntry({ ...binary, archive: "https://dl.google.com/server.tar" }), error: /archive filename/ },
+  { name: "rejects non-tar.gz archive", snapshot: withEntry({ ...binary, archive: "https://storage.googleapis.com/antigravity-public/server.zip" }), error: /archive filename/ },
   { name: "rejects absolute command", snapshot: withEntry({ ...binary, cmd: "/tmp/server" }), error: /Unsafe ACP registry command/ },
   { name: "rejects parent traversal", snapshot: withEntry({ ...binary, cmd: "./bin/../../server" }), error: /Unsafe ACP registry command/ },
   { name: "rejects backslash command", snapshot: withEntry({ ...binary, cmd: "bin\\server" }), error: /Unsafe ACP registry command/ },
@@ -81,14 +81,10 @@ for (const row of [
 
 test("derives safe distribution names from archive filenames", () => {
   const cases = [
-    { url: "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.4.3-darwin-arm64.zip", expected: "agy-acp-server-1.4.3-darwin-arm64" },
-    { url: "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.4.3-darwin-x86_64.zip", expected: "agy-acp-server-1.4.3-darwin-x86_64" },
-    { url: "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.4.3-linux-arm64.zip", expected: "agy-acp-server-1.4.3-linux-arm64" },
-    { url: "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.4.3-linux-x86_64.zip", expected: "agy-acp-server-1.4.3-linux-x86_64" },
     { url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/darwin-arm/cli_mac_arm64.tar.gz", expected: "cli_mac_arm64" },
     { url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.29-4984632496750592/darwin-arm/cli_mac_arm64.tar.gz", version: "1.5.29", expected: "cli_mac_arm64-1.5.29" },
-    { url: "https://example.test/archive.zip?download=1", expected: "archive" },
-    { url: "https://example.test/%2e%2e/escape.zip", expected: "escape" },
+    { url: "https://example.test/archive.tar.gz?download=1", expected: "archive" },
+    { url: "https://example.test/%2e%2e/escape.tar.gz", expected: "escape" },
   ];
 
   for (const row of cases) {
@@ -96,13 +92,13 @@ test("derives safe distribution names from archive filenames", () => {
   }
 });
 
-test("rejects unsafe or non-ZIP archive filenames", () => {
+test("rejects unsafe or non-tar.gz archive filenames", () => {
   const cases = [
     "https://example.test/",
-    "https://example.test/archive.tar",
-    "https://example.test/archive%2Fescape.zip",
-    "https://example.test/%2e%2e.zip",
-    "https://example.test/?archive.zip",
+    "https://example.test/archive.zip",
+    "https://example.test/archive%2Fescape.tar.gz",
+    "https://example.test/%2e%2e.tar.gz",
+    "https://example.test/?archive.tar.gz",
   ];
   for (const url of cases) assert.throws(() => distributionName({ url }));
 });

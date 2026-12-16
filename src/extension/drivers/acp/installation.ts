@@ -52,12 +52,6 @@ function installationDirectory(agentHome: string, release: Release): string {
   return path.join(installationRoot(agentHome), distributionName(release));
 }
 
-function requiredExecutables(release: Release): string[] {
-  return release.executable === "agy_acp_server.par"
-    ? [release.executable, "localharness_external"]
-    : [release.executable];
-}
-
 function safeRelative(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !value.includes("\\") && !value.includes("\0") &&
     value.split("/").every((component) => component !== "" && component !== "." && component !== "..");
@@ -132,7 +126,7 @@ async function validateInstallation(directory: string, release: Release, signal:
       if (file.type === "file" && recorded.type === "file" &&
         (file.size !== recorded.size || await hashFile(path.join(directory, file.path), signal) !== recorded.sha256)) return false;
     }
-    for (const required of requiredExecutables(release)) {
+    for (const required of [release.executable]) {
       const file = expected.get(required);
       if (file?.type !== "file" || !(file.mode & 0o111)) return false;
       await fsp.access(path.join(directory, required), fs.constants.X_OK);
@@ -323,8 +317,7 @@ async function install(options: InstallationOptions, signal: AbortSignal, emit: 
       return { executable: path.join(directory, release.executable), args: [...release.args] };
     }
     staging = await fsp.mkdtemp(path.join(root, ".staging-"));
-    const archiveExt = new URL(release.url).pathname.endsWith(".tar.gz") ? ".tar.gz" : ".zip";
-    const archive = path.join(staging, `archive${archiveExt}`);
+    const archive = path.join(staging, "archive.tar.gz");
     await downloadArchive(archive, release, options.fetch ?? globalThis.fetch, signal, emit);
     signal.throwIfAborted();
     const distribution = path.join(staging, "distribution");
@@ -334,7 +327,7 @@ async function install(options: InstallationOptions, signal: AbortSignal, emit: 
     signal.throwIfAborted();
     progress("validate", `Checking ACP ${release.version} files and executable permissions`);
     const { files } = await inventory(distribution, signal, true);
-    for (const required of requiredExecutables(release)) {
+    for (const required of [release.executable]) {
       const entry = files.find((file) => file.path === required);
       if (entry?.type !== "file" || !(entry.mode & 0o111)) throw new Error(`ACP distribution is missing required executable ${required}; nothing was installed`);
       await fsp.access(path.join(distribution, required), fs.constants.X_OK);

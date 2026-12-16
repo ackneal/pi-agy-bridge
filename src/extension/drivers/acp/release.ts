@@ -18,7 +18,7 @@ const registry = JSON.parse(readFileSync(new URL("./registry.json", import.meta.
 
 export function distributionName(release: Pick<Release, "url"> & Partial<Pick<Release, "version">>): string {
   const filename = path.posix.basename(new URL(release.url).pathname);
-  const match = /^([A-Za-z0-9][A-Za-z0-9._-]*)\.(?:zip|tar\.gz)$/.exec(filename);
+  const match = /^([A-Za-z0-9][A-Za-z0-9._-]*)\.tar\.gz$/.exec(filename);
   if (!match) {
     throw new Error(`Unsafe or invalid ACP archive filename '${filename}'.`);
   }
@@ -48,10 +48,7 @@ export function resolveRelease(platform: NodeJS.Platform = process.platform, arc
   }
 
   const url = new URL(entry.archive);
-  const isOfficialHost =
-    url.hostname === "dl.google.com" ||
-    (url.hostname === "storage.googleapis.com" && url.pathname.startsWith("/antigravity-public/"));
-  if (url.protocol !== "https:" || !isOfficialHost || url.port || url.username || url.password) {
+  if (url.protocol !== "https:" || url.hostname !== "storage.googleapis.com" || !url.pathname.startsWith("/antigravity-public/") || url.port || url.username || url.password) {
     throw new Error("ACP registry archive must use an official HTTPS Google download URL");
   }
   distributionName({ url: entry.archive });

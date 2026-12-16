@@ -41,7 +41,7 @@ export class Driver implements BridgeDriver {
     const override = process.env.AGY_ACP_DIR;
     if (override?.trim()) {
       const executable = detectExecutable();
-      if (!executable) throw new Error(`AGY_ACP_DIR must be an absolute directory containing executable regular file antigravity (or agy_acp_server.par and localharness_external): ${override}. Fix its path and permissions, or unset it to use the managed ACP installation.`);
+      if (!executable) throw new Error(`AGY_ACP_DIR must be an absolute directory containing executable regular file antigravity: ${override}. Fix its path and permissions, or unset it to use the managed ACP installation.`);
       return resolveConnectionOptions(executable);
     }
 
