@@ -29,7 +29,7 @@ export class Turn {
   private completed = false;
   private inputStarted = false;
   private hasToolActivity = false;
-  private readonly toolWarnings = new Map<string, number>();
+  private readonly toolWarnings = new Set<string>();
   private readonly options: TurnOptions;
 
   constructor(options: TurnOptions) {
@@ -93,7 +93,6 @@ export class Turn {
     if (cancelled) {
       this.cancel(rawMessage);
     } else {
-      this.flushToolWarnings();
       const mcpServer = this.runtime?.mcpServer ?? session.activeMcpServer;
       const hasPendingToolCalls = Boolean(mcpServer?.hasPendingCalls);
       const phase = hasPendingToolCalls
@@ -140,13 +139,6 @@ export class Turn {
     }
   }
 
-  private flushToolWarnings(): void {
-    for (const [message, count] of this.toolWarnings) {
-      if (count > 1) this.displayToolWarning(`${message} (${count} total)`);
-    }
-    this.toolWarnings.clear();
-  }
-
   private handleEvent(event: RuntimeEvent): void {
     if (!this.ownsRuntime()) return;
     if (event.type === "tool-warning") {
@@ -154,9 +146,8 @@ export class Turn {
 
       const message = formatToolWarning(this.runtime!.proc.driver, event.name, event.args, event.status, event.reason);
       if (event.reason !== "notification-limit" && !this.options.adapter.isCompleted()) {
-        const count = this.toolWarnings.get(message) ?? 0;
-        this.toolWarnings.set(message, count + 1);
-        if (count > 0) return;
+        if (this.toolWarnings.has(message)) return;
+        this.toolWarnings.add(message);
       }
 
       this.displayToolWarning(message);
@@ -247,7 +238,6 @@ export class Turn {
     if (!adapter.isCompleted() || this.completed || !this.ownsRuntime()) return;
 
     this.completed = true;
-    this.flushToolWarnings();
 
     const message = adapter.message;
     const hasPendingCalls = this.runtime!.mcpServer.hasPendingCalls;
@@ -288,7 +278,6 @@ export class Turn {
   private failRuntime(error: Error): void {
     if (!this.ownsRuntime()) return;
 
-    this.flushToolWarnings();
     const message = formatFailureMessage(error, {
       phase: "tool-handoff",
       hasPendingToolCalls: true,
@@ -300,7 +289,6 @@ export class Turn {
 
   private cancel(message: string): void {
     const { session, adapter } = this.options;
-    this.flushToolWarnings();
     adapter.handleTermination("aborted", message);
     if (!this.ownsSession()) return;
     const mcpServer = this.runtime?.mcpServer ?? session.activeMcpServer;

@@ -77,7 +77,7 @@ for (const row of [
       dispatch({ type: "complete", reason: "stop", resumable: true });
     }
 
-    const expected = row.repeated ? [...immediate, `${immediate[0]} (3 total)`] : immediate;
+    const expected = immediate;
     assert.deepEqual(onWarning.mock.calls.map(({ arguments: [message] }) => message), expected);
     assert.equal(session.activeProcess, proc);
     assert.equal(session.activeMcpServer, mcpServer);
