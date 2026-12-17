@@ -2,11 +2,12 @@ import type { Api, Context, Model, Usage } from "@earendil-works/pi-ai";
 import type { BridgeIPC } from "../bridge/ipc.ts";
 import type { PiToolCallBatch } from "../bridge/capabilities.ts";
 import type { PiRuntimeOutput } from "./output.ts";
-import type { DriverSession, DriverSubmission, RuntimeEvent, ToolWarningReason, ToolWarningStatus } from "../drivers/types.ts";
+import type { DriverSession, DriverSubmission, RuntimeEvent } from "../drivers/types.ts";
 import { formatFailureMessage } from "../drivers/failure.ts";
 import type { LiveSession } from "../session/session.ts";
 import type { RuntimeSessionStore, RuntimeSessionSync } from "../session/state.ts";
 import { debugArtifact, debugLog } from "../shared/debug.ts";
+import { formatToolWarning } from "./tool-warning.ts";
 import { estimateUsageCost, splitPromptUsage } from "./usage-accounting.ts";
 
 interface TurnOptions {
@@ -19,7 +20,7 @@ interface TurnOptions {
   preparationId: symbol;
   signal: AbortSignal | undefined;
   sessionVersion: string;
-  onWarning?: (name: string, args: unknown, status: ToolWarningStatus, reason?: ToolWarningReason) => void;
+  onWarning?: (message: string) => void;
   onAccounting?: (usage: Usage) => void;
 }
 
@@ -28,6 +29,7 @@ export class Turn {
   private completed = false;
   private inputStarted = false;
   private hasToolActivity = false;
+  private readonly toolWarnings = new Set<string>();
   private readonly options: TurnOptions;
 
   constructor(options: TurnOptions) {
@@ -129,14 +131,26 @@ export class Turn {
     return this.runtime ? this.ownsRuntime() : this.options.session.ownsPreparation(this.options.preparationId);
   }
 
+  private displayToolWarning(message: string): void {
+    try {
+      this.options.onWarning?.(message);
+    } catch (error) {
+      debugLog("warning", "Could not display tool warning:", error);
+    }
+  }
+
   private handleEvent(event: RuntimeEvent): void {
     if (!this.ownsRuntime()) return;
     if (event.type === "tool-warning") {
-      try {
-        this.options.onWarning?.(event.name, event.args, event.status, event.reason);
-      } catch (error) {
-        debugLog("warning", "Could not display ACP tool warning:", error);
+      if (!this.options.onWarning) return;
+
+      const message = formatToolWarning(this.runtime!.proc.driver, event.name, event.args, event.status, event.reason);
+      if (event.reason !== "notification-limit" && !this.options.adapter.isCompleted()) {
+        if (this.toolWarnings.has(message)) return;
+        this.toolWarnings.add(message);
       }
+
+      this.displayToolWarning(message);
       return;
     }
 
@@ -224,6 +238,7 @@ export class Turn {
     if (!adapter.isCompleted() || this.completed || !this.ownsRuntime()) return;
 
     this.completed = true;
+
     const message = adapter.message;
     const hasPendingCalls = this.runtime!.mcpServer.hasPendingCalls;
     debugArtifact("assistant-message", { sessionId: session.piSessionId, message });
