@@ -18,6 +18,7 @@ Workspace Instructions, when present, contain the current system instructions an
 - \`— ERROR: <reason>\` means failure. \`— ABORTED\` means cancellation. Cancellation does not prove success or rollback.
 - \`— UNKNOWN\` means the result is unconfirmed. It is not an automatic retry.
 - Reconstructed history omits tool result bodies. Do not infer status or failure from omitted or truncated output.
+- \`[Earlier conversation omitted: ...]\` and \`[Assistant tool calls]: (... omitted ...)\` mark history folded for prompt size, not failed or missing work.
 - Image placeholders record MIME types, not image content. Do not infer image details from a placeholder.
 - Before you claim success, verify past actions against tool records or confirmed-success entries.
 - Current user messages contain active requests. Native image blocks supply image input for those requests.
