@@ -78,7 +78,22 @@ test("doctor reads isolated fixtures without installing or discovering", async (
     const defaultReport = await collectDoctorReport({ driver: "cli", executable });
     assert.ok(defaultReport.includes(`  ! Plugin ${bundled.name} not installed (bundled ${bundled.version})`));
     assert.match(defaultReport, /Will install automatically on next Antigravity CLI use\./);
-    await assert.rejects(fs.access(path.join(home, ".gemini/config/plugins", bundled.name)));
+    const installedDir = path.join(home, ".gemini/config/plugins", bundled.name);
+    await assert.rejects(fs.access(installedDir));
+
+    for (const asset of ["mcp_config.json", "hooks/gate-tools.js", "agents/pi-standalone.md"]) {
+      await fs.cp(DEFAULT_AGY_PLUGIN_DIR, installedDir, { recursive: true });
+      const file = path.join(installedDir, asset);
+      await fs.writeFile(file, "stale");
+
+      const report = await collectDoctorReport({ driver: "cli", executable });
+
+      assert.match(report, /! Plugin pi-agy-bridge .* needs repair/);
+      assert.match(report, /Will update automatically on next Antigravity CLI use\./);
+      assert.doesNotMatch(report, /\(Plugin /);
+      assert.equal(await fs.readFile(file, "utf8"), "stale");
+      await fs.rm(installedDir, { recursive: true });
+    }
 
     for (const row of [
       { catalogModels: undefined, models: undefined, expected: /! Models: 0 cached/ },

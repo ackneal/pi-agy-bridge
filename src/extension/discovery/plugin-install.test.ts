@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { DEFAULT_AGY_PLUGIN_DIR, ensureAgyPluginInstalled } from "./plugin-install.ts";
+import { comparePluginAssets, DEFAULT_AGY_PLUGIN_DIR, ensureAgyPluginInstalled } from "./plugin-install.ts";
 
 async function readTree(root: string): Promise<Map<string, Buffer>> {
   const files = new Map<string, Buffer>();
@@ -138,6 +138,20 @@ for (const failureStage of ["backup", "replacement", "restoration"] as const) {
   });
 }
 
+for (const asset of ["agents/pi-standalone.md", "hooks/gate-tools.js", "hooks.json"]) {
+  test(`same-version plugin repairs edited ${asset} without invoking the CLI`, async () => {
+    await withTemporaryHome(async (home) => {
+      const target = path.join(home, ".gemini", "config", "plugins", "pi-agy-bridge");
+      await fs.cp(DEFAULT_AGY_PLUGIN_DIR, target, { recursive: true });
+      await fs.writeFile(path.join(target, asset), "edited");
+
+      await ensureAgyPluginInstalled(path.join(home, "missing-agy"));
+
+      assert.deepEqual(await readTree(target), await readTree(DEFAULT_AGY_PLUGIN_DIR));
+    });
+  });
+}
+
 test("same-version plugin missing the required ACP agent synchronizes once without invoking the CLI", async (t) => {
   await withTemporaryHome(async (home) => {
     const target = path.join(home, ".gemini", "config", "plugins", "pi-agy-bridge");
@@ -163,7 +177,9 @@ test("same-version ensures are a true no-op and never rewrite the static tree, w
     const { executable, calls } = await writeFakeAgy(home);
     const target = path.join(home, ".gemini", "config", "plugins", "pi-agy-bridge");
     await ensureAgyPluginInstalled(executable, DEFAULT_AGY_PLUGIN_DIR);
-    await fs.writeFile(path.join(target, "marker.txt"), "keep-marker");
+    assert.equal(await comparePluginAssets(DEFAULT_AGY_PLUGIN_DIR, target), "exact");
+    await fs.writeFile(path.join(target, "hooks", "marker.txt"), "keep-marker");
+    assert.equal(await comparePluginAssets(DEFAULT_AGY_PLUGIN_DIR, target), "extra");
     const beforeFiles = await readTree(target);
     const beforeMetadata = await readFileMetadata(target);
 
