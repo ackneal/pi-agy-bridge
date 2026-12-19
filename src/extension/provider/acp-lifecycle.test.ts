@@ -420,6 +420,39 @@ describe("ACP pending tool lifecycle", () => {
   }
 });
 
+test("reused ACP runtime rejects oversized current text before sending or settling it", async (t) => {
+  const { directory, executable } = await createCliHome(t);
+  const driver = new CliDriver();
+  mockCliTransport(t, driver, executable);
+  const bridge = new Bridge({ getActiveTools: () => [], getAllTools: () => [] } as unknown as ExtensionAPI, driver);
+  const sessionId = bridge.piContextAdapter.bind(SessionManager.inMemory(directory));
+  const session = bridge.liveSessions.getOrCreate(sessionId);
+  t.after(() => bridge.liveSessions.disposeAll());
+  t.mock.method(BridgeIPC.prototype, "start", async () => {});
+  t.mock.getter(BridgeIPC.prototype, "bridgeUri", () => "unix:///synthetic.sock");
+  t.mock.getter(BridgeIPC.prototype, "hasPendingCalls", () => false);
+  t.mock.method(BridgeIPC.prototype, "close", async () => {});
+  const prompt = t.mock.method(AcpSessionClient.prototype, "prompt", async () => ({ stopReason: "end_turn" }));
+  const decide = t.mock.method(bridge.runtimeSessionSync, "decide");
+  const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 1 }] };
+  const previous = await streamProvider(boundaryModel, context, { sessionId }, bridge).result();
+  assert.equal(previous.stopReason, "stop", previous.errorMessage ?? "initial ACP completion");
+  assert.equal(prompt.mock.callCount(), 1);
+  assert.equal(bridge.runtimeSessionSync.getSyncedMessageCount(session), 2);
+
+  const result = await streamProvider(boundaryModel, { messages: [
+    ...context.messages, previous,
+    { role: "user", content: "U".repeat(160_001), timestamp: 3 },
+    { role: "system", content: "", timestamp: 4 },
+  ] }, { sessionId }, bridge).result();
+
+  assert.deepEqual(decide.mock.calls.at(-1)?.result, { action: "continue" });
+  assert.equal(result.stopReason, "error");
+  assert.match(result.errorMessage ?? "", /Current prompt text \(160001 UTF-8 bytes\) exceeds the 160000-byte context budget/);
+  assert.equal(prompt.mock.callCount(), 1);
+  assert.equal(bridge.runtimeSessionSync.getSyncedMessageCount(session), 2);
+});
+
 describe("ACP resume recovery", () => {
   test("provider falls back to new session when resume fails", { timeout: 10000 }, async (t) => {
     const pi = { getActiveTools: () => [], getAllTools: () => [] } as unknown as ExtensionAPI;

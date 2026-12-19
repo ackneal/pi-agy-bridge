@@ -960,6 +960,51 @@ describe("UTF-8 prompt byte budget and two-stage history folding", () => {
       maxTextBytes: 1_000,
       expectError: /exceeds the 1000-byte context budget.*Shorten the prompt or move large content into a file/i,
     },
+    ...[false, true].map((reconstruct): BudgetCase => ({
+      name: `oversized current user followed by system rejects in ${reconstruct ? "rebuild" : "incremental"} mode`,
+      context: { messages: [
+        { role: "user", content: "U".repeat(1_001), timestamp: 1 },
+        { role: "system", content: "", timestamp: 2 },
+      ] },
+      reconstruct,
+      syncedMessageCount: 0,
+      maxTextBytes: 1_000,
+      expectError: /Current prompt text \(1001 UTF-8 bytes\) exceeds the 1000-byte context budget/,
+    })),
+    {
+      name: "incremental current user text across a system record must fit as a whole",
+      context: { messages: [
+        { role: "user", content: "U".repeat(499), timestamp: 1 },
+        { role: "system", content: "", timestamp: 2 },
+        { role: "user", content: "V".repeat(500), timestamp: 3 },
+      ] },
+      reconstruct: false,
+      syncedMessageCount: 0,
+      maxTextBytes: 1_000,
+      expectError: /Current prompt text \(1001 UTF-8 bytes\) exceeds the 1000-byte context budget/,
+    },
+    ...[
+      { name: "assistant", messages: [assistantText("earlier assistant", 2)] },
+      { name: "tool result", messages: assistantToolBatch(0, 1) },
+    ].map((boundary): BudgetCase => {
+      const current = `CURRENT_${"U".repeat(992)}`;
+      return {
+        name: `incremental ${boundary.name} separates earlier text from an intact current user followed by system`,
+        context: { messages: [
+          { role: "user", content: `EARLIER_${"U".repeat(2_000)}`, timestamp: 0 },
+          ...boundary.messages,
+          { role: "user", content: current, timestamp: 3 },
+          { role: "system", content: "new instructions", timestamp: 4 },
+        ] },
+        reconstruct: false,
+        syncedMessageCount: 0,
+        maxTextBytes: 1_000,
+        verify(messages, prompt) {
+          assert.equal(prompt, current);
+          assert.deepEqual(messages.map((message) => message.role), ["user", "system"]);
+        },
+      };
+    }),
     {
       name: "incremental multi-message update truncates/omits earlier unacknowledged updates while keeping trailing user intact",
       context: {

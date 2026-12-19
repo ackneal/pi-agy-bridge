@@ -587,49 +587,48 @@ export function prepareSystemMessages(context: Context): BridgeMessage[] {
   return system ? [{ role: "system", content: system }] : [];
 }
 
+function prepareIncrementalMessages(messages: readonly Message[]): BridgeMessage[] {
+  return messages.flatMap((message): BridgeMessage[] => {
+    if (message.role === "user") {
+      const parts = userParts(message);
+      return parts.length ? [{ role: "user", content: parts }] : [];
+    }
+    return [{
+      role: message.role === "system" ? "system" : "user",
+      content: serializeContextUpdate([message], "incremental_conversation"),
+    }];
+  });
+}
+
 function prepareIncrementalBridgeMessages(
   unacknowledged: readonly Message[],
   maxTextBytes: number,
 ): BridgeMessage[] {
   let trailingSplit = unacknowledged.length;
-  while (trailingSplit > 0 && unacknowledged[trailingSplit - 1]!.role === "user") {
+  while (trailingSplit > 0) {
+    const { role } = unacknowledged[trailingSplit - 1]!;
+    if (role !== "user" && role !== "system") break;
     trailingSplit--;
   }
 
-  const trailingMessages: BridgeMessage[] = [];
-  for (const message of unacknowledged.slice(trailingSplit)) {
-    const parts = userParts(message as Extract<Message, { role: "user" }>);
-    if (parts.length) trailingMessages.push({ role: "user", content: parts });
-  }
-
-  const trailingTextBlocks = trailingMessages.flatMap((message) =>
-    typeof message.content === "string"
-      ? (message.content ? [message.content] : [])
-      : message.content.flatMap((part) => part.type === "text" && part.text ? [part.text] : []));
+  const trailingMessages = prepareIncrementalMessages(unacknowledged.slice(trailingSplit));
+  const trailingTextBlocks = trailingMessages.flatMap((message) => {
+    if (message.role === "system") return [];
+    if (typeof message.content === "string") return [message.content];
+    return message.content.flatMap((part) => part.type === "text" && part.text ? [part.text] : []);
+  });
   const trailingBytes = combinedTextBytes(trailingTextBlocks);
   if (trailingBytes > maxTextBytes) {
     throw createOversizedPromptError(trailingBytes, maxTextBytes);
   }
 
-  const earlierPrepared: BridgeMessage[] = [];
-  for (const message of unacknowledged.slice(0, trailingSplit)) {
-    if (message.role === "user") {
-      const parts = userParts(message);
-      if (parts.length) earlierPrepared.push({ role: "user", content: parts });
-    } else {
-      earlierPrepared.push({
-        role: message.role === "system" ? "system" : "user",
-        content: serializeContextUpdate([message], "incremental_conversation"),
-      });
-    }
-  }
-
+  const earlierPrepared = prepareIncrementalMessages(unacknowledged.slice(0, trailingSplit));
   if (earlierPrepared.length === 0) {
     return trailingMessages;
   }
 
   let remaining = maxTextBytes - trailingBytes;
-  let hasNonSystemText = trailingTextBlocks.length > 0;
+  let hasNonSystemText = trailingBytes > 0;
   const retainedEarlier: BridgeMessage[] = [];
 
   for (let index = earlierPrepared.length - 1; index >= 0; index--) {
