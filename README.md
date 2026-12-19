@@ -151,18 +151,4 @@ Run `/agy-bridge:doctor` to inspect the `agy` executable, plugin status, models,
 
 ## Development
 
-Use [Bun](https://bun.sh) to install dependencies and Node.js (`>= 24`) to run checks and tests:
-
-```bash
-# Install dependencies
-bun install
-
-# Verify version alignment
-bun run check:version
-
-# Run TypeScript type check
-bun run typecheck
-
-# Run test suite (offline/mocked; no installed agy required)
-bun run test
-```
+See the [contributor guide](https://github.com/ackneal/pi-agy-bridge/blob/main/CONTRIBUTING.md) for setup, offline checks, opt-in live tests, and the release process.
