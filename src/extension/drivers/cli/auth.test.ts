@@ -45,12 +45,6 @@ describe("AgyAcp isAuthRequiredError", () => {
 });
 
 describe("AgyAcp Auth Backend probe", () => {
-  test("returns false when executable is not detected", async () => {
-    const backend = createAuthenticationBackend(() => undefined, () => "/tmp", async () => {});
-    const onUsage = () => {};
-    assert.equal(await backend.probe(new AbortController().signal, onUsage), false);
-  });
-
   for (const { label, sessionNewError, expected, expectUsage } of [
     {
       label: "session/new succeeds -> authenticated",
@@ -409,8 +403,11 @@ for (const operation of ["probe", "login"] as const) {
       if (stage === "success") {
         assert.equal(await result, operation === "probe" ? true : undefined);
       } else if (stage === "missing executable") {
-        if (operation === "probe") assert.equal(await result, false);
-        else await assert.rejects(result, /Antigravity CLI executable not found/);
+        await assert.rejects(result, {
+          name: "CompatibilityError",
+          code: "BINARY_NOT_FOUND",
+          message: /Antigravity CLI executable not found.*Install.*agy.*PATH/,
+        });
       } else {
         await assert.rejects(result, (error) => error === (stage === "installation failure" ? failure : reason));
       }
