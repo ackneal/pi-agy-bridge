@@ -23,6 +23,7 @@ import type { AgyUsage } from "../runtime/usage.ts";
 import { createBridgeDriver } from "../drivers/driver.ts";
 import type { BridgeDriver, DriverFailure } from "../drivers/types.ts";
 import { debugArtifact, debugLog } from "../shared/debug.ts";
+import { CompatibilityError } from "../shared/types.ts";
 import { AgyAuthentication, getAgyBridgeAuthEnvironment, isAgyBridgeEnabled } from "./auth.ts";
 import { synchronizeAgyAuthentication } from "./auth-sync.ts";
 import { collectDoctorReport, type DoctorOptions } from "./doctor.ts";
@@ -347,17 +348,21 @@ export class Bridge {
             const driver = this.driver;
             const authPath = path.join(getAgentDir(), "auth.json");
             const original = readStoredCredential("agy", authPath);
+            let message: string | undefined;
             try {
               await this.authentication.detect(lifetime);
             } catch (error) {
               if (lifetime.aborted) return;
               debugLog("auth", "Startup authentication check failed:", error);
+              if (error instanceof CompatibilityError && error.code === "BINARY_NOT_FOUND") message = error.message;
             }
             if (lifetime.aborted) return;
             await synchronizeAgyAuthentication(this.authentication, driver.id, authPath, lifetime, original);
             if (lifetime.aborted) return;
             if (this.authentication.status === "unauthenticated") {
-              const message = "Antigravity is not signed in. Run /login and select Antigravity [pi-agy-bridge].";
+              message = "Antigravity is not signed in. Run /login and select Antigravity [pi-agy-bridge].";
+            }
+            if (message) {
               if (ctx.hasUI) {
                 this.clearAuthenticationReminder();
                 const dismiss = this.progressStatus.show(ctx.ui, message);

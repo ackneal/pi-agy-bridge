@@ -849,7 +849,137 @@ describe("UTF-8 prompt byte budget and two-stage history folding", () => {
     { role: "user", content: "請給出最終結論🚀", timestamp: 100 },
   ];
 
+  const continuation: Message[] = [
+    { role: "user", content: "old task", timestamp: 0 },
+    assistantText("done"),
+    { role: "user", content: "Compare both outputs", timestamp: 3 },
+    {
+      ...metadata, role: "assistant", stopReason: "toolUse", timestamp: 4,
+      content: ["left", "right"].map((id) => ({ type: "toolCall", id, name: "read", arguments: { path: id } })),
+    },
+    { role: "toolResult", toolName: "read", toolCallId: "left", content: [{ type: "text", text: "漢🚀".repeat(30_000) }], isError: false, timestamp: 5 },
+    { role: "toolResult", toolName: "read", toolCallId: "right", content: [{ type: "text", text: "unavailable" }], isError: true, timestamp: 6 },
+  ];
+
   const cases: BudgetCase[] = [
+    ...[60, 120, Buffer.byteLength("[Tool results omitted]"), 12].map((remaining): BudgetCase => {
+      const current = "u".repeat(DEFAULT_PROMPT_TEXT_BYTE_BUDGET - remaining - 2);
+      return {
+        name: `replay omission takes priority over history with ${remaining} bytes left`,
+        context: { messages: [
+          { role: "user", content: "go", timestamp: 1 },
+          { ...metadata, role: "assistant", stopReason: "toolUse", timestamp: 2, content: [{ type: "toolCall", id: "x", name: "read", arguments: { path: "x" } }] },
+          { role: "toolResult", toolName: "read", toolCallId: "x", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 3 },
+          { role: "user", content: current, timestamp: 4 },
+        ] },
+        reconstruct: true, replayToolResultsFrom: 2,
+        verify(messages, prompt) {
+          assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+          assert.ok(prompt.endsWith(current));
+          assert.equal(prompt.includes("[Tool results omitted]"), remaining >= Buffer.byteLength("[Tool results omitted]"));
+          if (remaining <= 60) assert.ok(!prompt.includes("[User]: go"));
+        },
+      };
+    }),
+    {
+      name: "replay preserves a useful prefix when the full batch of statuses cannot fit",
+      context: { messages: [...assistantToolBatch(0, 20), { role: "user", content: "continue", timestamp: 3 }] },
+      reconstruct: true, replayToolResultsFrom: 1, maxTextBytes: 500,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= 500);
+        assert.ok(prompt.includes("id: call-0-0, status: success"));
+        assert.ok(prompt.includes("> ok"));
+        assert.ok(prompt.includes("[Tool result replay truncated:"));
+        assert.ok(prompt.endsWith("continue"));
+      },
+    },
+    {
+      name: "tiny continuation budget cannot overflow with a history marker",
+      context: { messages: continuation }, reconstruct: true, replayToolResultsFrom: 4, maxTextBytes: 30,
+      verify(_messages, prompt) {
+        assert.equal(prompt, "[Tool results omitted]");
+      },
+    },
+    {
+      name: "exact-fit continuation with short prior history needs no omission marker",
+      context: { messages: continuation }, reconstruct: true,
+      replayToolResultsFrom: 4,
+      maxTextBytes: Buffer.byteLength(serializePrompt(prepareBridgeMessages({ messages: continuation }, true, undefined, [], 4, 250_000))),
+      verify(messages, prompt) {
+        assert.equal(messages[0]?.content, serializeConversation(continuation));
+        assert.ok(!prompt.includes("truncated"));
+      },
+    },
+    {
+      name: "replay below 80% still preserves the active task across a long assistant update",
+      context: { messages: [
+        { role: "user", content: "old".repeat(4000), timestamp: 0 },
+        assistantText("done"), continuation[2]!, assistantText("m".repeat(41_000)), continuation[3]!,
+        { role: "toolResult", toolName: "read", toolCallId: "left", content: [{ type: "text", text: "漢".repeat(40_000) + "END_LEFT" }], isError: false, timestamp: 5 },
+        continuation[5]!,
+      ] },
+      reconstruct: true, replayToolResultsFrom: 5,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        assert.ok(prompt.includes("[User]: Compare both outputs"));
+        assert.ok(prompt.includes('read(path="left")'));
+        assert.ok(prompt.includes("END_LEFT"));
+      },
+    },
+    {
+      name: "near-fit replay keeps the latest task across intervening history and the full result",
+      context: { messages: [
+        ...continuation.slice(0, 3), assistantText("middle".repeat(1_000)), continuation[3]!,
+        { role: "toolResult", toolName: "read", toolCallId: "left", content: [{ type: "text", text: "x".repeat(159_000) + "END_LEFT" }], isError: false, timestamp: 5 },
+        continuation[5]!,
+      ] },
+      reconstruct: true, replayToolResultsFrom: 5,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        assert.ok(prompt.includes("[Earlier conversation omitted: 3 history blocks due to prompt size limit]"));
+        assert.ok(prompt.includes("[User]: Compare both outputs"));
+        assert.ok(prompt.includes('read(path="left")'));
+        assert.ok(prompt.includes("END_LEFT"));
+        assert.ok(!prompt.includes("truncated"));
+      },
+    },
+    {
+      name: "short call summaries leave room for the entire continuation task",
+      context: { messages: [
+        { role: "user", content: "x".repeat(270) + "END_TASK", timestamp: 3 }, ...continuation.slice(3),
+      ] },
+      reconstruct: true, replayToolResultsFrom: 2, maxTextBytes: 2_000,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= 2_000);
+        assert.ok(prompt.includes("END_TASK"));
+        assert.ok(prompt.includes('read(path="right")'));
+        assert.ok(prompt.includes("[Tool result replay truncated:"));
+      },
+    },
+    {
+      name: "oversized continuation replay keeps the latest task, calls and later failure",
+      context: { messages: continuation }, reconstruct: true, replayToolResultsFrom: 4,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        assert.ok(prompt.includes("[User]: Compare both outputs"));
+        assert.ok(prompt.includes('read(path="left")'));
+        assert.ok(prompt.includes('read(path="right") — ERROR: unavailable'));
+        assert.ok(prompt.includes("> 漢🚀"));
+        assert.ok(prompt.includes("[Tool result replay truncated:"));
+        assert.ok(prompt.includes("id: right, status: error"));
+      },
+    },
+    {
+      name: "under-budget continuation replay leaves the full history intact exactly once",
+      context: { messages: continuation }, reconstruct: true, replayToolResultsFrom: 4, maxTextBytes: 250_000,
+      verify(messages, prompt) {
+        assert.equal(messages.length, 2);
+        assert.equal(messages[0]?.content, serializeConversation(continuation));
+        assert.equal(prompt.split("Compare both outputs").length, 2);
+        assert.ok(prompt.endsWith("> unavailable"));
+        assert.ok(!prompt.includes("truncated"));
+      },
+    },
     {
       name: "under-budget conversation stays byte-for-byte identical to serializeConversation",
       context: {

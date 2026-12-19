@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -17,7 +17,7 @@ import type {
   Usage,
 } from "@earendil-works/pi-ai";
 import { prepareDriverCwd, resolveGeminiHome } from "../../src/extension/drivers/cwd.ts";
-import { SessionMode, type BridgeMessage, type RuntimeEvent } from "../../src/extension/drivers/types.ts";
+import { SessionMode, type BridgeMessage, type PrepareDriverInput, type RuntimeEvent } from "../../src/extension/drivers/types.ts";
 import { Connection } from "../../src/extension/drivers/cli/connection.ts";
 import { DEFAULT_AGY_PLUGIN_DIR } from "../../src/extension/discovery/plugin-install.ts";
 import { modelDefaults, UNSUPPORTED_THINKING_LEVELS } from "../../src/extension/discovery/model-metadata.ts";
@@ -53,6 +53,7 @@ import {
   removeTempWorkspace,
   requireInstalledLivePlugin,
   runLiveCleanup,
+  verifySwatches,
   waitForCancellationCleanup,
   type LiveCheckResult,
 } from "./harness.ts";
@@ -188,24 +189,13 @@ class LiveTurnHarness {
   readonly registry = new LiveSessionRegistry(this.disposalAudit.recordFailure);
   readonly sync = new RuntimeSessionSync();
   readonly checkpoints = new InMemoryCheckpointStore();
-  private readonly disposers = new Set<() => Promise<void>>();
 
   constructor(appDataDir: string) {
     this.driver = new LiveDriver(appDataDir);
   }
 
-  trackCleanup(fn: () => Promise<void>): void {
-    this.disposers.add(fn);
-  }
-
-  async disposeAll(): Promise<void> {
-    const tasks = Object.fromEntries([...this.disposers].map((fn, index) => [`tracked teardown ${index + 1}`, fn]));
-    this.disposers.clear();
-    try {
-      await runLiveCleanup({ sessions: () => this.registry.disposeAll(), ...tasks });
-    } finally {
-      this.disposalAudit.assertSuccess();
-    }
+  prepareSession(input: PrepareDriverInput) {
+    return this.disposalAudit.observePreparation(input.session, this.driver.prepareSession(input));
   }
 
   async runSingleTurn(params: {
@@ -237,7 +227,7 @@ class LiveTurnHarness {
       ? new LiveSession(params.sessionId, this.disposalAudit.recordFailure)
       : this.registry.getOrCreate(params.sessionId));
     if (standalone) {
-      this.trackCleanup(() => liveSession.dispose());
+      this.disposalAudit.trackCleanup(() => liveSession.dispose());
     }
 
     const preparationId = liveSession.beginPreparation();
@@ -268,7 +258,7 @@ class LiveTurnHarness {
     let unsubscribeSpy: (() => void) | undefined;
     try {
       const systemMessages: BridgeMessage[] = prepareSystemMessages(params.context);
-      const runtime = await this.driver.prepareSession({
+      const runtime = await this.prepareSession({
         model: params.model,
         context: params.context,
         messages: systemMessages,
@@ -341,6 +331,7 @@ class LiveTurnHarness {
       return result;
     } catch (error) {
       turn.fail(error);
+      if (error instanceof LiveCleanupError) throw error;
       return await adapter.stream.result();
     } finally {
       unsubscribeSpy?.();
@@ -539,7 +530,7 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
         cwd,
         args: ["acp", "--stdio", "--process-per-session", "--app-data-dir", appDataDir, "--agent", "pi-standalone"],
       });
-      const disposeConnection = () => connection.dispose();
+      const disposeConnection = harness.disposalAudit.trackDiscovery(() => connection.dispose());
       const abort = () => { void disposeConnection().catch(() => {}); };
       signal.addEventListener("abort", abort, { once: true });
 
@@ -594,7 +585,8 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
         return `agy ${detectedVersion}, ${discovered.length} ACP models, no prompts`;
       } finally {
         signal.removeEventListener("abort", abort);
-        await runLiveCleanup({ "ACP discovery connection": disposeConnection });
+        await waitForCancellationCleanup(disposeConnection(), CANCEL_CLEANUP_TIMEOUT_MS,
+          "ACP discovery cleanup exceeded its deadline.");
       }
     });
 
@@ -810,8 +802,15 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
 
     // 5) Multimodal Images
     await runScenario("5", "Multimodal Images", async (signal) => {
-      const redPngBase64 = createSolidPngBase64(16, 16, [255, 0, 0]);
-      const bluePngBase64 = createSolidPngBase64(16, 16, [0, 0, 255]);
+      const palette = [
+        { name: "red", rgb: [255, 0, 0] },
+        { name: "green", rgb: [0, 255, 0] },
+        { name: "blue", rgb: [0, 0, 255] },
+        { name: "yellow", rgb: [255, 255, 0] },
+      ] as const;
+      const first = palette[randomInt(palette.length)]!;
+      const others = palette.filter((color) => color !== first);
+      const second = others[randomInt(others.length)]!;
 
       const swatchTool: MockToolDefinition = {
         tool: {
@@ -825,7 +824,7 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
         execute: async () => ({
           content: [
             { type: "text", text: "Here is the second color swatch image." },
-            { type: "image", mimeType: "image/png", data: bluePngBase64 },
+            { type: "image", mimeType: "image/png", data: createSolidPngBase64(16, 16, second.rgb) },
           ],
         }),
       };
@@ -844,12 +843,12 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
                 type: "text",
                 text:
                   "I attached the first 16x16 solid color image in this prompt. Also call get_second_swatch to view the second 16x16 solid color image. " +
-                  "Identify both primary colors (choose from red, green, blue, yellow) in your final answer.",
+                  "Choose from red, green, blue, yellow. Reply only with the two color names separated by a comma, prompt first and tool second.",
               },
               {
                 type: "image",
                 mimeType: "image/png",
-                data: redPngBase64,
+                data: createSolidPngBase64(16, 16, first.rgb),
               },
             ],
             timestamp: Date.now(),
@@ -859,10 +858,8 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
 
       await harness.registry.remove(sessionId);
 
-      requireScenario(/\bred\b/i.test(observed.assistantText), "The assistant did not identify the prompt swatch.");
-      requireScenario(/\bblue\b/i.test(observed.assistantText), "The assistant did not identify the tool swatch.");
-
-      return "identified prompt=red and mcp-tool=blue";
+      verifySwatches(observed, first.name, second.name);
+      return `identified prompt=${first.name} and mcp-tool=${second.name}`;
     });
 
     // 6) Continuity & Rebuild
@@ -1047,7 +1044,7 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
         });
 
         const systemMessages = prepareSystemMessages(context);
-        const runtime = await harness.driver.prepareSession({
+        const runtime = await harness.prepareSession({
           model: selectedModel,
           context,
           messages: systemMessages,
@@ -1111,7 +1108,7 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
         signal.removeEventListener("abort", forwardAbort);
         const removal = runLiveCleanup({ "cancellation scenario session": () => harness.registry.remove(sessionId) });
         // A deadline does not cancel removal, and the registry no longer owns a detached session.
-        harness.trackCleanup(() => removal);
+        harness.disposalAudit.trackCleanup(() => removal);
         await waitForCancellationCleanup(removal, CANCEL_CLEANUP_TIMEOUT_MS);
       }
 
@@ -1120,7 +1117,7 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
   } finally {
     try {
       await finishLiveCleanup(
-        () => harness.disposeAll(),
+        () => harness.disposalAudit.disposeAll(() => harness.registry.disposeAll()),
         () => runLiveCleanup({
           "temporary workspace": () => removeTempWorkspace(workspaceDir, tmpRoot),
           "isolated app data": () => removeIsolatedAppDataDir(appDataDir, geminiHome),

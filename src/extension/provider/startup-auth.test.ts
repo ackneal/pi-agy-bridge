@@ -306,7 +306,7 @@ for (const savedDriver of ["cli", "acp"] as const) {
   });
 }
 
-for (const outcome of ["success", "required", "error"] as const) {
+for (const outcome of ["success", "required", "error", "missing executable"] as const) {
   for (const saved of ["absent", "matching", "legacy acp"] as const) {
     test(`cli startup ${outcome} with ${saved} credential`, async (t) => {
       const directory = await registerAuthHomeFixture(t);
@@ -316,10 +316,12 @@ for (const outcome of ["success", "required", "error"] as const) {
       let start!: (event: SessionStartEvent, context: ExtensionContext) => void;
       let shutdown!: () => Promise<void>;
       const driver = new CliDriver();
-      const probe = t.mock.method(driver.authentication, "probe", async () => {
-        if (outcome === "error") throw new Error("fixture connection failure");
-        return outcome === "success";
-      });
+      const probe = outcome === "missing executable"
+        ? t.mock.method(driver, "detectExecutable", () => undefined)
+        : t.mock.method(driver.authentication, "probe", async () => {
+            if (outcome === "error") throw new Error("fixture connection failure");
+            return outcome === "success";
+          });
       const login = t.mock.method(driver.authentication, "login", async () => { throw new Error("must not log in"); });
       const sendMessage = t.mock.fn();
       const notify = t.mock.fn();
@@ -354,12 +356,17 @@ for (const outcome of ["success", "required", "error"] as const) {
         if (record?.type === "oauth") assert.equal(record.driver, "cli");
       } else if (outcome === "required") assert.equal(record, undefined);
       else assert.deepEqual(record, original);
-      assert.equal(sendMessage.mock.callCount(), outcome === "required" && !hasUI ? 1 : 0);
+      const reminder = outcome === "required" || outcome === "missing executable";
+      assert.equal(sendMessage.mock.callCount(), reminder && !hasUI ? 1 : 0);
       assert.equal(notify.mock.callCount(), 0);
-      assert.equal(setStatus.mock.callCount(), outcome === "required" && hasUI ? 1 : 0);
-      if (outcome === "required") {
+      assert.equal(setStatus.mock.callCount(), reminder && hasUI ? 1 : 0);
+      if (reminder) {
         const message = hasUI ? setStatus.mock.calls[0]!.arguments[1] : sendMessage.mock.calls[0]!.arguments[0].content;
-        assert.match(message, /\/login.*Antigravity \[pi-agy-bridge\]/);
+        if (outcome === "required") assert.match(message, /\/login.*Antigravity \[pi-agy-bridge\]/);
+        else {
+          assert.match(message, /install.*agy.*PATH/i);
+          assert.doesNotMatch(message, /\/login/);
+        }
       }
 
       start({ type: "session_start", reason: "startup" }, context);
@@ -368,9 +375,9 @@ for (const outcome of ["success", "required", "error"] as const) {
       assert.equal(probe.mock.callCount(), 1);
       assert.equal(piLogin.mock.callCount(), outcome === "success" && saved !== "matching" ? 1 : 0);
       assert.equal(piLogout.mock.callCount(), outcome === "required" && saved !== "absent" ? 1 : 0);
-      assert.equal(sendMessage.mock.callCount(), outcome === "required" && !hasUI ? 1 : 0);
+      assert.equal(sendMessage.mock.callCount(), reminder && !hasUI ? 1 : 0);
       assert.equal(notify.mock.callCount(), 0);
-      if (outcome === "required" && hasUI) assert.deepEqual(setStatus.mock.calls.at(-1)?.arguments, ["agy-bridge", undefined]);
+      if (reminder && hasUI) assert.deepEqual(setStatus.mock.calls.at(-1)?.arguments, ["agy-bridge", undefined]);
     });
   }
 }

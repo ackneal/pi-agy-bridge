@@ -56,14 +56,15 @@ export function authorizePiMcpPermission(
   const call = request.toolCall;
   if (!call || (call.kind !== undefined && call.kind !== null && call.kind !== "other")) return cancelled;
 
-  const fromName = parseEagerPiMcpToolName(call.name);
   const normalizedTitle = call.title?.trim().replace(/^(?:run|running)\s+/i, "");
-  const fromTitle = parseEagerPiMcpToolName(normalizedTitle);
-  const identity = fromName ?? fromTitle ?? (isRegisteredPiMcpTool(call._meta?.mcp, allowedToolNames) ? call._meta.mcp : undefined);
-  if (!identity || !isRegisteredPiMcpTool(identity, allowedToolNames)) return cancelled;
-  if (fromName && fromTitle && fromName.tool !== fromTitle.tool) return cancelled;
-  if (typeof normalizedTitle === "string" && normalizedTitle.startsWith(PI_EAGER_MCP_PREFIX) &&
-    normalizedTitle.slice(PI_EAGER_MCP_PREFIX.length) !== identity.tool) return cancelled;
+  const metadata = call._meta?.mcp;
+  const identity = metadata === undefined ? parseEagerPiMcpToolName(call.name ?? normalizedTitle) : metadata;
+  if (!isRegisteredPiMcpTool(identity, allowedToolNames)) return cancelled;
+
+  const eagerName = `${PI_EAGER_MCP_PREFIX}${identity.tool}`;
+  if (call.name != null && call.name !== eagerName) return cancelled;
+  if (normalizedTitle?.startsWith("mcp_") && normalizedTitle !== eagerName) return cancelled;
+
   if (call.rawInput !== undefined && (call.rawInput === null || typeof call.rawInput !== "object" || Array.isArray(call.rawInput))) {
     return cancelled;
   }

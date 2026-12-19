@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_AGY_PLUGIN_DIR, readPluginManifest, resolveMcpEntrypoint } from "../discovery/plugin-install.ts";
+import { comparePluginAssets, DEFAULT_AGY_PLUGIN_DIR, readPluginManifest, resolveMcpEntrypoint } from "../discovery/plugin-install.ts";
 import { formatDoctorQuotaLines, type AgyUsage } from "../runtime/usage.ts";
 import { validateAgyVersion } from "../runtime/version.ts";
 import type { DriverFailure, DriverId } from "../drivers/types.ts";
@@ -37,9 +37,9 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<strin
   }
 
   const pluginLines: string[] = [];
-  const pluginDir = options.pluginDir ?? DEFAULT_AGY_PLUGIN_DIR;
+  const pluginDir = path.resolve(options.pluginDir ?? DEFAULT_AGY_PLUGIN_DIR);
   try {
-    const source = await readPluginManifest(path.join(path.resolve(pluginDir), "plugin.json"));
+    const source = await readPluginManifest(path.join(pluginDir, "plugin.json"));
     if (!source) throw new Error(`Bundled plugin manifest not found: ${pluginDir}`);
     const target = path.join(os.homedir(), ".gemini", "config", "plugins", source.name);
     const installed = await readPluginManifest(path.join(target, "plugin.json"));
@@ -48,11 +48,12 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<strin
         `  ! Plugin ${source.name} not installed (bundled ${source.version}) — ${target}`,
         "    Will install automatically on next Antigravity CLI use."
       );
-    } else if (installed.version === source.version) {
+    } else if (installed.version === source.version && await comparePluginAssets(pluginDir, target) !== "stale") {
       runtimeLine += ` (Plugin ${installed.version})`;
     } else {
+      const update = installed.version === source.version ? "needs repair" : `-> bundled ${source.version}`;
       pluginLines.push(
-        `  ! Plugin ${source.name} ${installed.version} -> bundled ${source.version} — ${target}`,
+        `  ! Plugin ${source.name} ${installed.version} ${update} — ${target}`,
         "    Will update automatically on next Antigravity CLI use."
       );
     }

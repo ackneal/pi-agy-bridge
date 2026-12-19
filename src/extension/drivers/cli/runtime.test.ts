@@ -503,7 +503,63 @@ describe("authorizePiMcpPermission", () => {
     { optionId: "allow", name: "Allow", kind: "allow_once" as const },
     { optionId: "deny", name: "Deny", kind: "reject_once" as const },
   ];
+  const read = "mcp_pi-agy-bridge_pi_read";
+  const readMeta = { mcp: { server: "pi-agy-bridge_pi", tool: "read" } };
+  const selected = { outcome: { outcome: "selected", optionId: "allow" } };
+  const cancelled = { outcome: { outcome: "cancelled" } };
+
   for (const row of [
+    {
+      name: "approves matching name, title and metadata",
+      call: { toolCallId: "1", name: read, title: `Running ${read}`, _meta: readMeta },
+      expected: selected,
+    },
+    {
+      name: "approves registered metadata with a display title",
+      call: { toolCallId: "1", title: "Read file", _meta: readMeta },
+      expected: selected,
+    },
+    {
+      name: "approves registered eager title without a name",
+      call: { toolCallId: "1", name: null, title: `Run ${read}` },
+      expected: selected,
+    },
+    {
+      name: "rejects foreign name despite Pi title",
+      call: { toolCallId: "1", name: "mcp_other_read", title: `Run ${read}` },
+      expected: cancelled,
+    },
+    {
+      name: "rejects non-Pi name despite Pi metadata",
+      call: { toolCallId: "1", name: "read_file", _meta: readMeta },
+      expected: cancelled,
+    },
+    {
+      name: "rejects foreign eager title despite Pi name",
+      call: { toolCallId: "1", name: read, title: "Running mcp_other_read" },
+      expected: cancelled,
+    },
+    {
+      name: "rejects foreign metadata despite Pi name",
+      call: { toolCallId: "1", kind: "other" as const, name: read, _meta: { mcp: { server: "other", tool: "read" } } },
+      expected: cancelled,
+    },
+    {
+      name: "rejects malformed metadata despite Pi name",
+      call: { toolCallId: "1", name: read, _meta: { mcp: null } },
+      expected: cancelled,
+    },
+    {
+      name: "rejects metadata for a different registered tool than the title",
+      call: { toolCallId: "1", title: "Run mcp_pi-agy-bridge_pi_bash", _meta: readMeta },
+      expected: cancelled,
+    },
+    {
+      name: "rejects a registered tool without allow_once",
+      call: { toolCallId: "1", name: read },
+      options: [{ optionId: "always", name: "Always", kind: "allow_always" as const }],
+      expected: cancelled,
+    },
     {
       name: "approves registered eager MCP tool",
       call: { toolCallId: "1", kind: "other" as const, name: "mcp_pi-agy-bridge_pi_read", title: "Run mcp_pi-agy-bridge_pi_read", rawInput: { path: "a.ts" } },
@@ -538,7 +594,7 @@ describe("authorizePiMcpPermission", () => {
   ]) {
     test(row.name, () => {
       const result = authorizePiMcpPermission(
-        { sessionId: row.sessionId ?? "session-1", toolCall: row.call, options: allowOptions },
+        { sessionId: row.sessionId ?? "session-1", toolCall: row.call, options: row.options ?? allowOptions },
         "session-1",
         new Set(["read", "bash"]),
       );

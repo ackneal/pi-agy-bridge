@@ -1,6 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk";
 import type { ProviderAuthInteraction } from "@earendil-works/pi-ai";
 import { fetchAgyUsage } from "../../runtime/usage.ts";
+import { CompatibilityError } from "../../shared/types.ts";
 import { AGY_APP_DATA_DIR } from "../cwd.ts";
 import type { DriverAuthentication } from "../types.ts";
 import { Connection } from "./connection.ts";
@@ -90,14 +91,23 @@ export function createAuthenticationBackend(
   fetchUsage: typeof fetchAgyUsage = fetchAgyUsage,
   appDataDir: string = AGY_APP_DATA_DIR,
 ): DriverAuthentication {
+  function requireExecutable(signal: AbortSignal): string {
+    signal.throwIfAborted();
+    const executable = detectExecutable();
+    signal.throwIfAborted();
+    if (!executable) {
+      throw new CompatibilityError("Antigravity CLI executable not found. Install agy or add it to your PATH.", {
+        code: "BINARY_NOT_FOUND",
+      });
+    }
+    return executable;
+  }
+
   return {
     label: "Antigravity CLI",
 
     async probe(signal, onUsage) {
-      signal.throwIfAborted();
-      const executable = detectExecutable();
-      signal.throwIfAborted();
-      if (!executable) return false;
+      const executable = requireExecutable(signal);
 
       await ensurePluginInstalled();
       signal.throwIfAborted();
@@ -137,10 +147,7 @@ export function createAuthenticationBackend(
     },
 
     async login(interaction, onUsage) {
-      interaction.signal.throwIfAborted();
-      const executable = detectExecutable();
-      interaction.signal.throwIfAborted();
-      if (!executable) throw new Error("Antigravity CLI executable not found");
+      const executable = requireExecutable(interaction.signal);
 
       await ensurePluginInstalled();
       interaction.signal.throwIfAborted();

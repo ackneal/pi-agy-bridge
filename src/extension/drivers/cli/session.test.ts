@@ -6,7 +6,7 @@ import { BridgeIPC } from "../../bridge/ipc.ts";
 import { parseModelsOutput } from "../../discovery/models.ts";
 import { Connection } from "./connection.ts";
 import { RuntimeSession } from "./runtime.ts";
-import { resolveModelAndEffort, prepareRuntime } from "./session.ts";
+import { PreparationCleanupError, resolveModelAndEffort, prepareRuntime } from "./session.ts";
 
 describe("resolveModelAndEffort", () => {
   const cases: {
@@ -101,6 +101,38 @@ describe("prepareRuntime reuse", () => {
 });
 
 describe("prepareRuntime lifecycle", () => {
+  for (const action of ["resume", "rebuild"] as const) {
+    test(`preserves cancelled ${action} cleanup failure before attachment`, async (t) => {
+      const session = new LiveSession("cli-cancelled-startup");
+      t.after(() => session.dispose());
+      const controller = new AbortController();
+      const failure = new Error("broker close failed");
+      t.mock.method(BridgeIPC.prototype, "start", async () => {});
+      const close = t.mock.method(BridgeIPC.prototype, "close", async () => { throw failure; }, { times: 1 });
+      const invalidate = t.mock.fn(async () => {});
+
+      await assert.rejects(prepareRuntime(
+        { id: "test-model" } as Model<any>, { messages: [] }, [], [],
+        { signal: controller.signal }, process.cwd(),
+        {
+          executable: process.execPath,
+          store: { get: async () => undefined, delete: invalidate },
+          sync: { decide: () => ({ action, conversationId: "previous" }) },
+          sessionVersion: "cli:v1",
+          installPlugin: async () => { controller.abort(); },
+        },
+        session, { baseModel: "test-model" }, session.beginPreparation(),
+      ), (error) => {
+        assert.ok(error instanceof PreparationCleanupError);
+        assert.deepEqual(error.errors, [controller.signal.reason, failure]);
+        return true;
+      });
+      assert.equal(close.mock.callCount(), 1);
+      assert.equal(invalidate.mock.callCount(), 0);
+      assert.equal(session.activeMcpServer, null);
+    });
+  }
+
   for (const stage of ["before lookup", "after lookup"] as const) {
     for (const reason of ["abort", "supersede"] as const) {
       test(`rejects ${reason} ${stage} before sync or installation`, async () => {
