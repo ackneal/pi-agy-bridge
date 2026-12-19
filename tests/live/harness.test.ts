@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import * as acp from "@agentclientprotocol/sdk";
 import { BridgeIPC } from "../../src/extension/bridge/ipc.ts";
+import { PreparationCleanupError } from "../../src/extension/drivers/cli/session.ts";
 import { LiveSessionRegistry } from "../../src/extension/session/session.ts";
 import { DEFAULT_AGY_PLUGIN_DIR, readPluginManifest } from "../../src/extension/discovery/plugin-install.ts";
 import { AuthenticationRequiredError, CompatibilityError } from "../../src/extension/shared/types.ts";
@@ -19,6 +20,7 @@ import {
   LiveCleanupError,
   LiveDisposalAudit,
   LiveInconclusiveError,
+  LiveScenarioError,
   LiveSkipError,
   assertSafeIsolatedAppDataDir,
   classifyLiveOutcome,
@@ -36,6 +38,7 @@ import {
   removeTempWorkspace,
   requireInstalledLivePlugin,
   runLiveCleanup,
+  verifySwatches,
   waitForCancellationCleanup,
   type LiveCheckStatus,
 } from "./harness.ts";
@@ -78,6 +81,28 @@ describe("opt-in guard", () => {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.trim(), LIVE_OPT_IN_SKIP_MESSAGE);
   });
+});
+
+describe("verifySwatches", () => {
+  for (const row of [
+    { name: "ordered swatches", answer: "Yellow, GREEN", called: true, stop: "stop" },
+    { name: "guess without a tool", answer: "yellow, green", called: false, stop: "stop", error: /not called/ },
+    { name: "incomplete turn", answer: "yellow, green", called: true, stop: "length", error: /did not finish/ },
+    { name: "reversed order", answer: "green, yellow", called: true, stop: "stop", error: /in order/ },
+    { name: "all choices", answer: "red, green, blue, yellow", called: true, stop: "stop", error: /in order/ },
+  ]) {
+    test(row.name, () => {
+      const observed = {
+        toolCallsExecuted: row.called ? [{ name: "get_second_swatch" }] : [],
+        finalAssistant: { stopReason: row.stop },
+        assistantText: row.answer,
+      };
+      const check = () => verifySwatches(observed, "yellow", "green");
+
+      if (row.error) assert.throws(check, { constructor: LiveScenarioError, message: row.error });
+      else assert.doesNotThrow(check);
+    });
+  }
 });
 
 describe("classifyLiveOutcome", () => {
@@ -164,6 +189,21 @@ describe("classifyLiveOutcome", () => {
     {
       name: "503 model overloaded",
       error: new Error("503 Service Unavailable: model is overloaded, try again later"),
+      expectedStatus: "INCONCLUSIVE",
+    },
+    {
+      name: "unavailable ACP setting is a contract failure",
+      error: new Error("ACP required configuration is unavailable: model"),
+      expectedStatus: "FAIL",
+    },
+    {
+      name: "unavailable tool is not a service outage",
+      error: new Error("unavailable tool"),
+      expectedStatus: "FAIL",
+    },
+    {
+      name: "upstream UNAVAILABLE status",
+      error: new Error("rpc error: code = UNAVAILABLE desc = retry later"),
       expectedStatus: "INCONCLUSIVE",
     },
     {
@@ -329,6 +369,56 @@ describe("offload payload evidence", () => {
 
       const found = await findOffloadedPayload(geminiHome, appDataDir, "synthetic-id", payload);
       assert.equal(found, row.matches ? await fs.realpath(file) : undefined);
+    });
+  }
+});
+
+describe("pre-attachment cleanup", () => {
+  for (const outcome of ["success", "failure", "pending"] as const) {
+    test(`discovery ${outcome} shares one disposal across abort, finally and shutdown`, async (t) => {
+      const audit = new LiveDisposalAudit();
+      const dispose = t.mock.fn(async () => {
+        if (outcome === "failure") throw new Error("private diagnostics");
+        if (outcome === "pending") await new Promise<void>(() => {});
+      });
+      const cleanup = audit.trackDiscovery(dispose);
+      const remove = t.mock.fn(async () => {});
+
+      const aborted = cleanup();
+      assert.equal(cleanup(), aborted);
+      if (outcome === "failure") {
+        await assert.rejects(aborted, { message: "Live cleanup failed: ACP discovery connection." });
+      }
+      const finish = finishLiveCleanup(() => audit.disposeAll(async () => {}), remove, 10);
+      if (outcome === "success") await finish;
+      else await assert.rejects(finish, outcome === "pending" ? /shutdown exceeded/ : /tracked teardown 1/);
+      assert.equal(dispose.mock.callCount(), 1);
+      assert.equal(remove.mock.callCount(), outcome === "success" ? 1 : 0);
+    });
+  }
+
+  for (const failed of [true, false]) {
+    test(`authentication error with ${failed ? "failed" : "successful"} preparation cleanup`, async (t) => {
+      const audit = new LiveDisposalAudit();
+      const registry = new LiveSessionRegistry(audit.recordFailure);
+      const session = registry.getOrCreate("preparation");
+      const auth = new AuthenticationRequiredError();
+      const error = failed ? new PreparationCleanupError([auth, new Error("private diagnostics")]) : auth;
+      const remove = t.mock.fn(async () => {});
+
+      await assert.rejects(audit.observePreparation(session, Promise.reject(error)), (caught) => {
+        if (failed) {
+          assert.deepEqual(classifyLiveOutcome(caught), { status: "FAIL", reason: "Live cleanup failed: ACP preparation." });
+        } else {
+          assert.equal(caught, auth);
+          assert.equal(classifyLiveOutcome(caught).status, "SKIP");
+        }
+        return true;
+      });
+      const finish = finishLiveCleanup(() => audit.disposeAll(() => registry.disposeAll()), remove, 100);
+      if (failed) await assert.rejects(finish, LiveCleanupError);
+      else await finish;
+      assert.equal(remove.mock.callCount(), failed ? 0 : 1);
     });
   }
 });

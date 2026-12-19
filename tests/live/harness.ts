@@ -4,8 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { AGY_APP_DATA_DIR, resolveGeminiHome } from "../../src/extension/drivers/cwd.ts";
-import { readPluginManifest } from "../../src/extension/discovery/plugin-install.ts";
+import { comparePluginAssets, readPluginManifest } from "../../src/extension/discovery/plugin-install.ts";
 import { isAuthRequiredError } from "../../src/extension/drivers/cli/auth.ts";
+import { PreparationCleanupError } from "../../src/extension/drivers/cli/session.ts";
 import type { LiveSession } from "../../src/extension/session/session.ts";
 import { AuthenticationRequiredError, CompatibilityError } from "../../src/extension/shared/types.ts";
 
@@ -129,24 +130,6 @@ export class LiveSkipError extends Error {
 export const LIVE_PLUGIN_SKIP_MESSAGE =
   "Install or refresh the bridge plugin from this checkout before running live verification. The live runner does not install plugins.";
 
-async function pluginAssetsMatch(source: string, installed: string): Promise<boolean> {
-  const [expected, actual] = await Promise.all([fs.lstat(source), fs.lstat(installed)]);
-  if (expected.isFile() && actual.isFile()) {
-    const [sourceBytes, installedBytes] = await Promise.all([fs.readFile(source), fs.readFile(installed)]);
-    return sourceBytes.equals(installedBytes);
-  }
-  if (!expected.isDirectory() || !actual.isDirectory()) return false;
-
-  const [sourceEntries, installedEntries] = await Promise.all([fs.readdir(source), fs.readdir(installed)]);
-  if (sourceEntries.length !== installedEntries.length || !sourceEntries.every((entry) => installedEntries.includes(entry))) {
-    return false;
-  }
-
-  const matches = await Promise.all(sourceEntries.map((entry) =>
-    pluginAssetsMatch(path.join(source, entry), path.join(installed, entry))));
-  return matches.every(Boolean);
-}
-
 export async function requireInstalledLivePlugin(pluginDir: string, homeDir = os.homedir()): Promise<void> {
   const manifest = await readPluginManifest(path.join(pluginDir, "plugin.json"));
   if (!manifest || !/^[A-Za-z0-9_-]+$/.test(manifest.name)) {
@@ -156,7 +139,7 @@ export async function requireInstalledLivePlugin(pluginDir: string, homeDir = os
   // Match the production installer location, even when GEMINI_HOME is overridden.
   const installedDir = path.join(homeDir, ".gemini", "config", "plugins", manifest.name);
   try {
-    if (await pluginAssetsMatch(pluginDir, installedDir)) return;
+    if (await comparePluginAssets(pluginDir, installedDir) === "exact") return;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "EACCES" && code !== "EPERM") throw error;
@@ -168,8 +151,57 @@ export class LiveCleanupError extends Error {}
 
 export class LiveScenarioError extends Error {}
 
+export function verifySwatches(
+  observed: { toolCallsExecuted: readonly { name: string }[]; finalAssistant: { stopReason: string }; assistantText: string },
+  first: string,
+  second: string,
+): void {
+  if (!observed.toolCallsExecuted.some(({ name }) => name === "get_second_swatch")) {
+    throw new LiveScenarioError("The image tool was not called.");
+  }
+  if (observed.finalAssistant.stopReason !== "stop") throw new LiveScenarioError("The image turn did not finish.");
+
+  const colors = observed.assistantText.trim().toLowerCase().split(/\s*,\s*/);
+  if (colors.length !== 2 || colors[0] !== first || colors[1] !== second) {
+    throw new LiveScenarioError("Expected exactly the prompt and tool swatch colors in order.");
+  }
+}
+
 export class LiveDisposalAudit {
   private readonly failures = new Set<LiveSession>();
+  private readonly disposers = new Set<() => Promise<void>>();
+
+  trackCleanup(fn: () => Promise<void>): void {
+    this.disposers.add(fn);
+  }
+
+  trackDiscovery(dispose: () => Promise<void>): () => Promise<void> {
+    let pending: Promise<void> | undefined;
+    const cleanup = () => pending ??= runLiveCleanup({ "ACP discovery connection": dispose });
+    this.trackCleanup(cleanup);
+    return cleanup;
+  }
+
+  async observePreparation<T>(session: LiveSession, preparation: Promise<T>): Promise<T> {
+    try {
+      return await preparation;
+    } catch (error) {
+      if (!(error instanceof PreparationCleanupError)) throw error;
+
+      this.recordFailure(session);
+      throw new LiveCleanupError("Live cleanup failed: ACP preparation.", { cause: error });
+    }
+  }
+
+  async disposeAll(sessions: () => Promise<void>): Promise<void> {
+    const tasks = Object.fromEntries([...this.disposers].map((fn, index) => [`tracked teardown ${index + 1}`, fn]));
+    this.disposers.clear();
+    try {
+      await runLiveCleanup({ sessions, ...tasks });
+    } finally {
+      this.assertSuccess();
+    }
+  }
 
   recordFailure = (session: LiveSession): void => {
     this.failures.add(session);
@@ -323,7 +355,7 @@ const SANDBOX_PERMISSION_RE = new RegExp([
 
 const INCONCLUSIVE_RE = new RegExp([
   "\\b(?:HTTP\\s*)?(?:429|503)\\b",
-  "\\b(?:RESOURCE_EXHAUSTED|UNAVAILABLE|OVERLOADED|RATE_LIMIT_EXCEEDED)\\b",
+  "\\b(?:RESOURCE_EXHAUSTED|OVERLOADED|RATE_LIMIT_EXCEEDED)\\b",
   "\\b(?:rate[- ]limit(?:ed)?|too many requests|quota exceeded|insufficient_quota|out of budget|monthly usage limit reached|GoUsageLimitError|FreeUsageLimitError|overloaded|service unavailable|model is overloaded|capacity|temporarily unavailable)\\b",
 ].join("|"), "i");
 
@@ -362,7 +394,7 @@ export function classifyLiveOutcome(
   ) {
     return { status: "SKIP", reason: "Antigravity could not access files or local sockets in this environment." };
   }
-  if (INCONCLUSIVE_RE.test(combined)) {
+  if (INCONCLUSIVE_RE.test(combined) || codes.includes("UNAVAILABLE") || /(?:^|\b(?:code|status)\s*[:=]\s*)UNAVAILABLE\b/m.test(combined)) {
     return { status: "INCONCLUSIVE", reason: "Antigravity quota, rate, or availability limit." };
   }
 
