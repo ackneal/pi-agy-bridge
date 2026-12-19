@@ -46,8 +46,13 @@ esac
   return { bridge, sessionId, live: bridge.liveSessions.getOrCreate(sessionId) };
 }
 
-for (const changed of [false, true]) {
-  test(`cli: parked tool_search ${changed ? "rebuilds for a changed" : "continues with the same"} MCP catalog`, { timeout: 10_000 }, async (t) => {
+for (const { changed, oversized } of [
+  { changed: false, oversized: false },
+  { changed: true, oversized: false },
+  { changed: true, oversized: true },
+]) {
+  const action = changed ? "rebuilds for a changed" : "continues with the same";
+  test(`cli: parked tool_search ${action} MCP catalog${oversized ? " with oversized output" : ""}`, { timeout: 10_000 }, async (t) => {
     const { bridge, sessionId, live } = await createFixture(t);
     const initial: Context = { messages: [
       { role: "system", content: "Fixture instructions", toolsAdded: [search, revoked], timestamp: 1 },
@@ -77,7 +82,7 @@ for (const changed of [false, true]) {
 
     const next: Context = { messages: [...initial.messages, first, {
       role: "toolResult", toolCallId: searchCall!.id, toolName: search.name, isError: false,
-      content: [{ type: "text", text: "fixture-search-completed" }], timestamp: 3,
+      content: [{ type: "text", text: oversized ? `fixture-search-completed ${"漢".repeat(60_000)}` : "fixture-search-completed" }], timestamp: 3,
     }] };
     if (changed) next.messages.push({
       role: "system", content: "", toolsAdded: [lookup], toolsRemoved: [{ name: revoked.name }], timestamp: 4,
