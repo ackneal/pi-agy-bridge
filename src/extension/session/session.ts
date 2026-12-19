@@ -86,6 +86,8 @@ export function calculateSyncKey(
   return `${systemPrompt}::${sortedTools}::${model}${effortPart}${agentPart}`;
 }
 
+type DisposalFailureObserver = (session: LiveSession) => void;
+
 export class LiveSession {
   public readonly id = randomUUID();
   public readonly piSessionId: string;
@@ -103,7 +105,7 @@ export class LiveSession {
   private preparationId: symbol | undefined;
   private disposal: Promise<void> | undefined;
 
-  constructor(piSessionId: string) {
+  constructor(piSessionId: string, private readonly onDisposalFailure?: DisposalFailureObserver) {
     this.piSessionId = piSessionId;
   }
 
@@ -209,12 +211,14 @@ export class LiveSession {
       // Abort listeners can start disposal before registry cleanup reaches us.
       if (previousDisposal) await previousDisposal;
 
+      let failed = false;
       const abortProcess = async () => {
         if (!proc) return;
         debugLog("session", "Disposing session: aborting active process");
         try {
           await proc.abort();
         } catch (err) {
+          failed = true;
           debugLog("session", "Error aborting active process during reset:", err);
         }
       };
@@ -226,10 +230,12 @@ export class LiveSession {
         try {
           await mcpServer.close();
         } catch (err) {
+          failed = true;
           debugLog("session", "Error closing Pi MCP server during reset:", err);
         }
       }
       if (!stopBeforeClosingBroker) await abortProcess();
+      if (failed) this.onDisposalFailure?.(this);
     })();
     this.disposal = disposal;
 
@@ -244,6 +250,8 @@ export class LiveSession {
 export class LiveSessionRegistry {
   private readonly sessions = new Map<string, LiveSession>();
 
+  constructor(private readonly onDisposalFailure?: DisposalFailureObserver) {}
+
   public get(piSessionId: string): LiveSession | undefined {
     return this.sessions.get(piSessionId);
   }
@@ -251,7 +259,7 @@ export class LiveSessionRegistry {
   public getOrCreate(piSessionId: string): LiveSession {
     let session = this.sessions.get(piSessionId);
     if (!session) {
-      session = new LiveSession(piSessionId);
+      session = new LiveSession(piSessionId, this.onDisposalFailure);
       this.sessions.set(piSessionId, session);
     }
     return session;

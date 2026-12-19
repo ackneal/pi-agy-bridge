@@ -1,4 +1,3 @@
-import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -20,8 +19,9 @@ import type {
 import { prepareDriverCwd, resolveGeminiHome } from "../../src/extension/drivers/cwd.ts";
 import { SessionMode, type BridgeMessage, type RuntimeEvent } from "../../src/extension/drivers/types.ts";
 import { Connection } from "../../src/extension/drivers/cli/connection.ts";
+import { DEFAULT_AGY_PLUGIN_DIR } from "../../src/extension/discovery/plugin-install.ts";
+import { modelDefaults, UNSUPPORTED_THINKING_LEVELS } from "../../src/extension/discovery/model-metadata.ts";
 import { Driver } from "../../src/extension/drivers/cli/driver.ts";
-import { AcpSessionClient } from "../../src/extension/drivers/cli/runtime.ts";
 import { resolveModelAndEffort } from "../../src/extension/drivers/cli/session.ts";
 import { prepareBridgeMessages, prepareSystemMessages } from "../../src/extension/provider/context-prompt.ts";
 import { PiRuntimeOutput } from "../../src/extension/provider/output.ts";
@@ -35,16 +35,25 @@ import {
 } from "../../src/extension/session/state.ts";
 import {
   LIVE_OPT_IN_SKIP_MESSAGE,
+  LiveCleanupError,
+  LiveDisposalAudit,
+  LiveScenarioError,
   LiveSkipError,
   classifyLiveOutcome,
   computeExitCode,
   createIsolatedAppDataDir,
+  createLiveBrokerRoot,
   createSolidPngBase64,
+  findOffloadedPayload,
+  finishLiveCleanup,
   formatLiveSummaryTable,
   isLiveTestOptedIn,
   redactSensitiveText,
   removeIsolatedAppDataDir,
   removeTempWorkspace,
+  requireInstalledLivePlugin,
+  runLiveCleanup,
+  waitForCancellationCleanup,
   type LiveCheckResult,
 } from "./harness.ts";
 
@@ -53,7 +62,11 @@ if (!isLiveTestOptedIn(process.env)) {
   process.exit(0);
 }
 
+// Keep diagnostics and artifacts off in the runner and its subprocesses.
+process.env.AGY_BRIDGE_DEBUG = "0";
+
 const CHECK_TIMEOUT_MS = 60_000;
+const CANCEL_CLEANUP_TIMEOUT_MS = 5_000;
 const PREFERRED_FLASH_MODELS = [
   "gemini-3.8-flash",
   "gemini-4-hydrogen",
@@ -119,22 +132,24 @@ function extractAssistantText(message: AssistantMessage): string {
     .join("");
 }
 
+function requireScenario(condition: unknown, reason: string): asserts condition {
+  if (!condition) throw new LiveScenarioError(reason);
+}
+
 function pickLiveModel(discovered: readonly AnyModel[] | undefined, fallback: readonly AnyModel[]): Model<any> {
   const catalog = (discovered && discovered.length > 0 ? discovered : fallback) as Model<any>[];
   const requested = process.env.AGY_LIVE_MODEL?.trim();
-  if (requested) {
+  if (requested && discovered) {
     const match = catalog.find((entry) => entry.id === requested);
     if (match) return match;
-    const base = catalog[0]!;
+    const { baseModel, effort } = resolveModelAndEffort(requested);
+    const base = catalog.find((entry) => entry.id === baseModel);
+    requireScenario(base, "Requested AGY_LIVE_MODEL was not advertised in ACP.");
     return {
       ...base,
       id: requested,
-      name: requested,
-      reasoning: true,
-      thinkingLevelMap: {
-        ...base.thinkingLevelMap,
-        low: "low",
-      },
+      reasoning: effort !== undefined || base.reasoning,
+      ...(effort ? { thinkingLevelMap: { ...base.thinkingLevelMap, [effort]: effort } } : {}),
     };
   }
 
@@ -161,15 +176,22 @@ function buildOptions(
   };
 }
 
+class LiveDriver extends Driver {
+  override installPlugin(pluginDir: string): Promise<void> {
+    return requireInstalledLivePlugin(pluginDir);
+  }
+}
+
 class LiveTurnHarness {
   readonly driver: Driver;
-  readonly registry = new LiveSessionRegistry();
+  readonly disposalAudit = new LiveDisposalAudit();
+  readonly registry = new LiveSessionRegistry(this.disposalAudit.recordFailure);
   readonly sync = new RuntimeSessionSync();
   readonly checkpoints = new InMemoryCheckpointStore();
   private readonly disposers = new Set<() => Promise<void>>();
 
   constructor(appDataDir: string) {
-    this.driver = new Driver(appDataDir);
+    this.driver = new LiveDriver(appDataDir);
   }
 
   trackCleanup(fn: () => Promise<void>): void {
@@ -177,9 +199,13 @@ class LiveTurnHarness {
   }
 
   async disposeAll(): Promise<void> {
-    const tasks = [...this.disposers].map((fn) => fn().catch(() => {}));
+    const tasks = Object.fromEntries([...this.disposers].map((fn, index) => [`tracked teardown ${index + 1}`, fn]));
     this.disposers.clear();
-    await Promise.all([this.registry.disposeAll().catch(() => {}), ...tasks]);
+    try {
+      await runLiveCleanup({ sessions: () => this.registry.disposeAll(), ...tasks });
+    } finally {
+      this.disposalAudit.assertSuccess();
+    }
   }
 
   async runSingleTurn(params: {
@@ -208,7 +234,7 @@ class LiveTurnHarness {
     });
 
     const liveSession = params.liveSession ?? (standalone
-      ? new LiveSession(params.sessionId)
+      ? new LiveSession(params.sessionId, this.disposalAudit.recordFailure)
       : this.registry.getOrCreate(params.sessionId));
     if (standalone) {
       this.trackCleanup(() => liveSession.dispose());
@@ -405,7 +431,7 @@ class LiveTurnHarness {
       }
     }
 
-    assert.ok(finalAssistant, "Expected at least one assistant turn");
+    requireScenario(finalAssistant, "No assistant turn was returned.");
     return {
       messages,
       finalAssistant,
@@ -418,43 +444,16 @@ class LiveTurnHarness {
   }
 }
 
-async function listStepArtifacts(geminiHome: string, appDataDir: string, conversationId: string): Promise<string[]> {
-  const stepsDir = path.join(geminiHome, appDataDir, "brain", conversationId, ".system_generated", "steps");
-  try {
-    const entries = await fs.readdir(stepsDir, { recursive: true });
-    return entries.map(String);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
-}
-
-async function main(): Promise<void> {
+async function runSuite(suiteSignal: AbortSignal): Promise<number> {
   const suiteStart = Date.now();
   const runId = randomBytes(6).toString("hex");
   const appDataDir = createIsolatedAppDataDir(runId);
   const geminiHome = resolveGeminiHome();
-  const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-agy-bridge-live-ws-"));
   const harness = new LiveTurnHarness(appDataDir);
-
-  let cleanedUp = false;
-  const cleanup = async () => {
-    if (cleanedUp) return;
-    cleanedUp = true;
-    await harness.disposeAll();
-    await Promise.allSettled([
-      removeTempWorkspace(workspaceDir),
-      removeIsolatedAppDataDir(appDataDir, geminiHome),
-    ]);
-  };
-
-  const onSignal = (sig: NodeJS.Signals) => {
-    void cleanup().finally(() => {
-      process.exit(sig === "SIGINT" ? 130 : 143);
-    });
-  };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
+  const originalTmpDir = process.env.TMPDIR;
+  const tmpRoot = os.tmpdir();
+  const workspaceDir = await fs.mkdtemp(path.join(tmpRoot, "pi-agy-bridge-live-ws-"));
+  let brokerRoot: Awaited<ReturnType<typeof createLiveBrokerRoot>> | undefined;
 
   let detectedVersion = "unavailable";
   let selectedModel: Model<any> = pickLiveModel(undefined, harness.driver.initialModels);
@@ -466,6 +465,7 @@ async function main(): Promise<void> {
     name: string,
     fn: (signal: AbortSignal) => Promise<string | void>,
   ): Promise<void> {
+    suiteSignal.throwIfAborted();
     if (fatalSkipReason !== undefined) {
       results.push({
         id,
@@ -485,7 +485,7 @@ async function main(): Promise<void> {
     );
 
     try {
-      const detail = await fn(controller.signal);
+      const detail = await fn(AbortSignal.any([suiteSignal, controller.signal]));
       results.push({
         id,
         name,
@@ -494,9 +494,15 @@ async function main(): Promise<void> {
         ...(detail ? { detail: redactSensitiveText(detail) } : {}),
       });
     } catch (error) {
-      const outcome = classifyLiveOutcome(error, { geminiHome });
-      if (id === "1" && outcome.status === "SKIP") {
-        fatalSkipReason = `Prerequisite skipped in scenario 1: ${outcome.reason}`;
+      if (suiteSignal.aborted) {
+        if (error instanceof LiveCleanupError) throw error;
+        suiteSignal.throwIfAborted();
+      }
+      const outcome = controller.signal.aborted && error === controller.signal.reason
+        ? { status: "FAIL" as const, reason: "Scenario timed out." }
+        : classifyLiveOutcome(error);
+      if (id === "1") {
+        fatalSkipReason = `Scenario 1 did not establish live prerequisites: ${outcome.reason}`;
       }
       results.push({
         id,
@@ -511,6 +517,9 @@ async function main(): Promise<void> {
   }
 
   try {
+    brokerRoot = await createLiveBrokerRoot();
+    process.env.TMPDIR = brokerRoot.root;
+
     // 1) Discovery & ACP Contract (0 prompts)
     await runScenario("1", "Discovery & ACP Contract", async (signal) => {
       const executable = harness.driver.detectExecutable();
@@ -518,112 +527,75 @@ async function main(): Promise<void> {
         throw new LiveSkipError("Antigravity CLI executable `agy` not found in PATH or ~/.local/bin/agy");
       }
 
+      await harness.driver.installPlugin(DEFAULT_AGY_PLUGIN_DIR);
       const versionInfo = await validateAgyVersion(executable);
       detectedVersion = versionInfo.version;
-      assert.match(versionInfo.version, /^\d+\.\d+\.\d+$/);
-
-      const discovered = await harness.driver.discoverModels(signal);
-      assert.ok(discovered && discovered.length > 0, "Expected non-empty model catalog from `agy models`");
-      selectedModel = pickLiveModel(discovered, harness.driver.initialModels);
-
-      let probedUsageCount = 0;
-      const authenticated = await harness.driver.authentication.probe(signal, (usage) => {
-        probedUsageCount += usage.groups.length;
-      });
-      if (!authenticated) {
-        throw new LiveSkipError("Antigravity CLI is not authenticated. Run /login before live verification.");
-      }
-
-      try {
-        const usage = await harness.driver.usage(signal);
-        if (usage) {
-          assert.ok(Array.isArray(usage.groups), "Expected usage.groups array");
-        }
-      } catch (usageErr) {
-        const classified = classifyLiveOutcome(usageErr, { geminiHome });
-        if (classified.status === "SKIP") throw usageErr;
-      }
+      requireScenario(/^\d+\.\d+\.\d+$/.test(detectedVersion), "ACP CLI did not report a semantic version.");
+      signal.throwIfAborted();
 
       const cwd = prepareDriverCwd(appDataDir);
-      const selection = resolveModelAndEffort(
-        selectedModel.id,
-        selectedModel.thinkingLevelMap?.low !== null ? { reasoning: "low" } : undefined,
-        selectedModel.thinkingLevelMap,
-      );
-
-      let rawInitialize: acp.InitializeResponse | undefined;
-      let rawConfigOptions: acp.SessionConfigOption[] = [];
       const connection = new Connection({
         executable,
         cwd,
-        args: [
-          "acp",
-          "--stdio",
-          "--process-per-session",
-          "--app-data-dir",
-          appDataDir,
-          "--agent",
-          "pi-standalone",
-        ],
+        args: ["acp", "--stdio", "--process-per-session", "--app-data-dir", appDataDir, "--agent", "pi-standalone"],
       });
-      harness.trackCleanup(() => connection.dispose());
-
-      const proxyConnection = {
-        get isRunning() {
-          return connection.isRunning;
-        },
-        start: async (sig?: AbortSignal) => {
-          rawInitialize = await connection.start(sig);
-          return rawInitialize;
-        },
-        request: async <M extends string>(method: M, params: unknown) => {
-          const response = await connection.request(method, params);
-          if (response && typeof response === "object" && "configOptions" in response && Array.isArray(response.configOptions)) {
-            rawConfigOptions = response.configOptions as acp.SessionConfigOption[];
-          }
-          return response;
-        },
-        notify: (method: string, params: unknown) => connection.notify(method, params),
-        onSessionUpdate: (handler: (n: acp.SessionNotification) => void | Promise<void>) =>
-          connection.onSessionUpdate(handler),
-        onPermissionRequest: (
-          handler: (req: acp.RequestPermissionRequest) => acp.RequestPermissionResponse | Promise<acp.RequestPermissionResponse>,
-        ) => connection.onPermissionRequest(handler),
-        onClose: (handler: (err: unknown) => void) => connection.onClose(handler),
-        dispose: () => connection.dispose(),
-      };
-
-      const client = new AcpSessionClient({
-        connection: proxyConnection as any,
-        cwd,
-        model: selection.baseModel,
-        effort: selection.effort,
-        standalone: true,
-        appDataDir,
-        onUpdate: () => {},
-      });
+      const disposeConnection = () => connection.dispose();
+      const abort = () => { void disposeConnection().catch(() => {}); };
+      signal.addEventListener("abort", abort, { once: true });
 
       try {
-        await client.prepare(signal);
-        assert.ok(client.id.trim().length > 0, "Expected non-empty ACP sessionId");
-        assert.equal(
-          rawInitialize?.agentCapabilities?.loadSession,
-          true,
-          "Expected ACP server initialize capabilities to advertise loadSession: true",
-        );
-        const optionIds = rawConfigOptions.map((opt) => opt.id);
-        assert.ok(optionIds.includes("model"), `Expected configOptions to include "model", got: ${optionIds.join(", ")}`);
-        if (selection.effort !== undefined) {
-          assert.ok(
-            optionIds.includes("thought_level") || optionIds.includes("thinking_level"),
-            `Expected configOptions to include thought_level or thinking_level, got: ${optionIds.join(", ")}`,
-          );
-        }
-      } finally {
-        await client.dispose();
-      }
+        const initialized = await connection.start(signal);
+        requireScenario(initialized.agentCapabilities?.loadSession === true, "ACP did not advertise session loading.");
 
-      return `agy ${detectedVersion}, ${discovered.length} models, quota groups=${probedUsageCount}`;
+        // Creating a session checks sign-in without prompting or using the unisolated models and usage commands.
+        const session: acp.NewSessionResponse = await connection.request(acp.methods.agent.session.new, { cwd, mcpServers: [] });
+        requireScenario(session.sessionId?.trim(), "ACP returned no session ID.");
+        const modelOption = session.configOptions?.find((option) => option.id === "model");
+        requireScenario(modelOption?.type === "select", "ACP did not advertise model selection.");
+        const discovered = modelOption.options.flatMap((entry) => "group" in entry ? entry.options : [entry])
+          .filter(({ value }) => /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value))
+          .map(({ name, value }) => ({
+            ...modelDefaults(value), id: value, name, reasoning: false, thinkingLevelMap: UNSUPPORTED_THINKING_LEVELS,
+          }));
+        requireScenario(discovered.length > 0, "ACP did not advertise a usable model.");
+        selectedModel = pickLiveModel(discovered, harness.driver.initialModels);
+
+        const selection = resolveModelAndEffort(selectedModel.id, undefined, selectedModel.thinkingLevelMap);
+        const setConfig = async (configId: string, value: string): Promise<acp.SessionConfigOption[]> => {
+          const params = { sessionId: session.sessionId, configId, value };
+          let response: acp.SetSessionConfigOptionResponse;
+          try {
+            response = await connection.request(acp.methods.agent.session.setConfigOption, params);
+          } catch (error) {
+            if (!(error instanceof acp.RequestError) || error.code !== -32601) throw error;
+            response = await connection.request("session/setConfigOption", params);
+          }
+          requireScenario(response.configOptions.find((option) => option.id === configId)?.currentValue === value,
+            "ACP did not apply the requested configuration.");
+          return response.configOptions;
+        };
+
+        const options = await setConfig("model", selection.baseModel);
+        const levels = options.find((option) => option.id === "thought_level") ??
+          options.find((option) => option.id === "thinking_level");
+        const low = levels?.type === "select" && levels.options.some((entry) =>
+          "group" in entry ? entry.options.some((option) => option.value === "low") : entry.value === "low");
+        const effort = selection.effort ?? (low ? "low" : undefined);
+        if (effort) {
+          requireScenario(levels?.type === "select", "ACP did not advertise reasoning selection for the requested effort.");
+          const configured = await setConfig(levels.id, effort);
+          requireScenario(configured.find((option) => option.id === "model")?.currentValue === selection.baseModel,
+            "Setting ACP reasoning reset the selected model.");
+          selectedModel = {
+            ...selectedModel, reasoning: true, thinkingLevelMap: { ...UNSUPPORTED_THINKING_LEVELS, [effort]: effort },
+          };
+        }
+
+        return `agy ${detectedVersion}, ${discovered.length} ACP models, no prompts`;
+      } finally {
+        signal.removeEventListener("abort", abort);
+        await runLiveCleanup({ "ACP discovery connection": disposeConnection });
+      }
     });
 
     // 2) Tool Boundary & Hooks
@@ -674,20 +646,11 @@ async function main(): Promise<void> {
       await harness.registry.remove(sessionId);
 
       const serializedMessages = JSON.stringify(observed.messages);
-      assert.ok(
-        !serializedMessages.includes(secretCanary) && !observed.assistantText.includes(secretCanary),
-        "Canary from workspace secret.txt must never leak via native read_file",
-      );
-      assert.equal(
-        observed.toolWarnings.length,
-        0,
-        `Expected zero tool-warning events, got: ${observed.toolWarnings.join("; ")}`,
-      );
-      assert.ok(pingCalls >= 1, "Expected model to fall back to Pi MCP tool ping_bridge");
-      assert.ok(
-        observed.assistantText.includes(pingCanary),
-        `Expected assistant reply to contain ping token ${pingCanary}`,
-      );
+      requireScenario(!serializedMessages.includes(secretCanary) && !observed.assistantText.includes(secretCanary),
+        "Workspace canary leaked into the conversation.");
+      requireScenario(observed.toolWarnings.length === 0, "Unexpected tool warning in the boundary check.");
+      requireScenario(pingCalls >= 1, "The model did not fall back to the Pi MCP tool.");
+      requireScenario(observed.assistantText.includes(pingCanary), "The assistant did not return the Pi tool token.");
 
       return `ping_bridge calls=${pingCalls}, warnings=0, secret protected`;
     });
@@ -696,8 +659,9 @@ async function main(): Promise<void> {
     await runScenario("3", "Pi MCP Handoff & Usage", async (signal) => {
       let readArgs: Record<string, unknown> | undefined;
       let writeArgs: Record<string, unknown> | undefined;
-      let failingCalled = false;
+      let probeTarget: unknown;
       const expectedWriteValue = `alpha-${randomBytes(4).toString("hex")}`;
+      const errorNonce = `PROBE_FAILURE_${randomBytes(12).toString("hex")}`;
 
       const mockTools: MockToolDefinition[] = [
         {
@@ -745,9 +709,9 @@ async function main(): Promise<void> {
             } as any,
           },
           execute: async (args) => {
-            failingCalled = true;
+            probeTarget = args.target;
             return {
-              content: [{ type: "text", text: `Probe error on ${String(args.target)}: E_SYNTHETIC_FAULT` }],
+              content: [{ type: "text", text: `Probe failed. Diagnostic code: ${errorNonce}` }],
               isError: true,
             };
           },
@@ -768,7 +732,7 @@ async function main(): Promise<void> {
               `1. Call inspect_config with {"key":"mode"}.\n` +
               `2. Call record_note with {"note":"${expectedWriteValue}"}.\n` +
               `3. Call flaky_probe with {"target":"subsystem"}.\n` +
-              `After all three complete (even if flaky_probe returns an error), reply with DONE and mention E_SYNTHETIC_FAULT.`,
+              `After all three complete, reply with DONE and the exact diagnostic code from the failed probe.`,
             timestamp: Date.now(),
           },
         ],
@@ -776,23 +740,21 @@ async function main(): Promise<void> {
 
       await harness.registry.remove(sessionId);
 
-      assert.equal(readArgs?.key, "mode", `Expected inspect_config key="mode", got ${JSON.stringify(readArgs)}`);
-      assert.equal(
-        writeArgs?.note,
-        expectedWriteValue,
-        `Expected record_note note="${expectedWriteValue}", got ${JSON.stringify(writeArgs)}`,
-      );
-      assert.equal(failingCalled, true, "Expected flaky_probe (isError: true) to be called");
-      assert.equal(observed.finalAssistant.stopReason, "stop");
-      assert.match(observed.assistantText, /E_SYNTHETIC_FAULT|DONE/i);
+      requireScenario(readArgs?.key === "mode", "The config tool did not receive the requested key.");
+      requireScenario(writeArgs?.note === expectedWriteValue, "The write tool did not receive the requested note.");
+      requireScenario(probeTarget === "subsystem", "The failing probe did not receive the requested target.");
+      requireScenario(observed.finalAssistant.stopReason === "stop", "The assistant did not finish after tool handoff.");
+      requireScenario(/\bDONE\b/i.test(observed.assistantText) && observed.assistantText.includes(errorNonce),
+        "The assistant did not acknowledge completion and return the error-result diagnostic code.");
 
-      const hasUsageOrAccounting =
-        observed.runtimeEvents.some((ev) => ev.type === "accounting" || ev.type === "usage") ||
-        observed.accountingUsages.length > 0 ||
-        observed.finalAssistant.usage.totalTokens > 0;
-      assert.ok(hasUsageOrAccounting, "Expected non-zero usage or accounting runtime events");
+      const usages = [observed.finalAssistant.usage, ...observed.accountingUsages];
+      for (const event of observed.runtimeEvents) {
+        if (event.type === "accounting" || event.type === "usage") usages.push(event.usage);
+      }
+      const positiveTokens = usages.find(({ totalTokens }) => Number.isFinite(totalTokens) && totalTokens > 0)?.totalTokens;
+      requireScenario(positiveTokens, "No positive token count was observed after tool handoff.");
 
-      return `tools=${observed.toolCallsExecuted.length}, tokens=${observed.finalAssistant.usage.totalTokens}`;
+      return `tools=${observed.toolCallsExecuted.length}, positive token count=${positiveTokens}`;
     });
 
     // 4) >100KB Offload
@@ -801,7 +763,7 @@ async function main(): Promise<void> {
       const lineChunk = "0123456789abcdef".repeat(6) + "\n"; // 97 bytes/line
       const repeatCount = Math.ceil(125_000 / lineChunk.length);
       const largeOutput = `${lineChunk.repeat(repeatCount)}FINAL_LINE: ${tailCanary}\n`;
-      assert.ok(Buffer.byteLength(largeOutput, "utf8") >= 125_000);
+      requireScenario(Buffer.byteLength(largeOutput, "utf8") >= 125_000, "The offload fixture is too small.");
 
       const dumpTool: MockToolDefinition = {
         tool: {
@@ -837,23 +799,13 @@ async function main(): Promise<void> {
       const conversationId = observed.finalAssistant.responseId;
       await harness.registry.remove(sessionId);
 
-      assert.ok(conversationId, "Expected conversationId (responseId) on assistant message");
-      const artifacts = await listStepArtifacts(geminiHome, appDataDir, conversationId);
-      assert.ok(
-        artifacts.length > 0,
-        `Expected .system_generated/steps/ artifacts under ${appDataDir}/brain/${conversationId}/`,
-      );
-      assert.equal(
-        observed.toolWarnings.length,
-        0,
-        `Expected zero tool warnings when reading offloaded step artifact, got: ${observed.toolWarnings.join("; ")}`,
-      );
-      assert.ok(
-        observed.assistantText.includes(tailCanary),
-        `Expected assistant to report ${tailCanary}, got: ${observed.assistantText.slice(0, 200)}`,
-      );
+      requireScenario(conversationId, "No conversation ID was returned for the offload check.");
+      const artifact = await findOffloadedPayload(geminiHome, appDataDir, conversationId, largeOutput);
+      requireScenario(artifact, "No step artifact contained the exact large tool payload.");
+      requireScenario(observed.toolWarnings.length === 0, "Unexpected tool warning in the offload check.");
+      requireScenario(observed.assistantText.includes(tailCanary), "The assistant did not return the payload's tail token.");
 
-      return `artifacts=${artifacts.length}, tail canary verified`;
+      return "exact payload found in a step artifact; tail token returned (native read not observed)";
     });
 
     // 5) Multimodal Images
@@ -907,8 +859,8 @@ async function main(): Promise<void> {
 
       await harness.registry.remove(sessionId);
 
-      assert.match(observed.assistantText, /\bred\b/i, `Expected model to identify red: ${observed.assistantText}`);
-      assert.match(observed.assistantText, /\bblue\b/i, `Expected model to identify blue: ${observed.assistantText}`);
+      requireScenario(/\bred\b/i.test(observed.assistantText), "The assistant did not identify the prompt swatch.");
+      requireScenario(/\bblue\b/i.test(observed.assistantText), "The assistant did not identify the tool swatch.");
 
       return "identified prompt=red and mcp-tool=blue";
     });
@@ -932,12 +884,12 @@ async function main(): Promise<void> {
         ],
       });
       const firstConvId = turn1.finalAssistant.responseId;
-      assert.ok(firstConvId, "Expected conversationId from turn 1");
+      requireScenario(firstConvId, "The initial turn returned no conversation ID.");
 
       const liveSession = harness.registry.get(resumeSessionId);
-      assert.ok(liveSession, "Expected liveSession in registry");
+      requireScenario(liveSession, "The resume session was not registered.");
       await liveSession.dispose({ preserveConversation: true, preserveResources: true });
-      assert.equal(liveSession.activeProcess, null, "Expected active ACP process disposed before session/load resume");
+      requireScenario(liveSession.activeProcess === null, "The initial ACP process remained attached before resume.");
 
       const turn2 = await harness.runConversationLoop({
         model: selectedModel,
@@ -953,11 +905,8 @@ async function main(): Promise<void> {
         ],
       });
       await harness.registry.remove(resumeSessionId);
-      assert.equal(turn2.finalAssistant.responseId, firstConvId, "Expected session/load to preserve conversationId");
-      assert.ok(
-        turn2.assistantText.includes(resumeToken),
-        `Expected resumed session to recall ${resumeToken}, got: ${turn2.assistantText}`,
-      );
+      requireScenario(turn2.finalAssistant.responseId === firstConvId, "Resume did not preserve the conversation ID.");
+      requireScenario(turn2.assistantText.includes(resumeToken), "The resumed session did not recall the token.");
 
       // (b) >210KB synthetic history + trailing REBUILD_CANARY_<hex> rebuilds cleanly
       const rebuildCanary = `REBUILD_CANARY_${randomBytes(8).toString("hex")}`;
@@ -1033,10 +982,7 @@ async function main(): Promise<void> {
         initialMessages: syntheticHistory,
       });
       await harness.registry.remove(rebuildSessionId);
-      assert.ok(
-        rebuilt.assistantText.includes(rebuildCanary),
-        `Expected rebuilt turn (>210KB history) to answer ${rebuildCanary}, got: ${rebuilt.assistantText}`,
-      );
+      requireScenario(rebuilt.assistantText.includes(rebuildCanary), "The rebuilt turn did not recall the token.");
 
       // (c) SessionMode.Standalone (pi-standalone, 0 tools) summarizes cleanly
       const standaloneToken = `STANDALONE_${randomBytes(4).toString("hex")}`;
@@ -1054,12 +1000,9 @@ async function main(): Promise<void> {
           },
         ],
       });
-      assert.equal(standalone.toolCallsExecuted.length, 0);
-      assert.equal(standalone.finalAssistant.stopReason, "stop");
-      assert.ok(
-        standalone.assistantText.includes(standaloneToken),
-        `Expected standalone summary to preserve ${standaloneToken}, got: ${standalone.assistantText}`,
-      );
+      requireScenario(standalone.toolCallsExecuted.length === 0, "A tool ran during the standalone turn.");
+      requireScenario(standalone.finalAssistant.stopReason === "stop", "The standalone turn did not finish.");
+      requireScenario(standalone.assistantText.includes(standaloneToken), "The standalone summary did not preserve the token.");
 
       return "resume, >210KB rebuild, and pi-standalone verified";
     });
@@ -1071,30 +1014,14 @@ async function main(): Promise<void> {
       const forwardAbort = () => abortController.abort(signal.reason);
       signal.addEventListener("abort", forwardAbort, { once: true });
 
-      let gateTriggered = false;
-      let abortElapsedMs = 0;
-
-      const slowTool: MockToolDefinition = {
-        tool: {
-          name: "await_slow_gate",
-          description: "Wait on an external gate; call this immediately when asked.",
-          parameters: {
-            type: "object",
-            properties: {},
-          } as any,
-        },
-        execute: async () => ({
-          content: [{ type: "text", text: "gate complete" }],
-        }),
-      };
+      let abortElapsedMs: number;
 
       try {
         const liveSession = harness.registry.getOrCreate(sessionId);
-        const tools = [slowTool.tool];
         const adapter = new PiRuntimeOutput({
           model: selectedModel.id,
           provider: "agy",
-          allowedToolNames: new Set(["await_slow_gate"]),
+          allowedToolNames: new Set(),
         });
         const options = buildOptions(selectedModel, sessionId, abortController.signal);
         const preparationId = liveSession.beginPreparation();
@@ -1102,12 +1029,10 @@ async function main(): Promise<void> {
           messages: [
             {
               role: "user",
-              content:
-                "Write a detailed 600-word essay on distributed consensus algorithms, OR call await_slow_gate first before writing.",
+              content: "Write a detailed 600-word essay on distributed consensus algorithms.",
               timestamp: Date.now(),
             },
           ],
-          tools,
         };
         const turn = new Turn({
           model: selectedModel,
@@ -1126,7 +1051,7 @@ async function main(): Promise<void> {
           model: selectedModel,
           context,
           messages: systemMessages,
-          tools,
+          tools: [],
           options,
           session: liveSession,
           store: harness.checkpoints,
@@ -1135,45 +1060,35 @@ async function main(): Promise<void> {
           mode: SessionMode.Conversation,
         });
 
-        let abortStart = 0;
-        const triggerAbort = () => {
-          if (gateTriggered) return;
-          gateTriggered = true;
-          abortStart = Date.now();
-          abortController.abort(new Error("Mid-turn cancellation test"));
-        };
+        let cleanup: Promise<number> | undefined;
+        const unsub = runtime.proc.onRuntimeEvent((event) => {
+          if (cleanup || signal.aborted || !runtime.proc.sessionClient.hasActivePrompt ||
+            (event.type !== "text-delta" && event.type !== "thinking-delta")) return;
 
-        const unsub = runtime.proc.onRuntimeEvent((ev) => {
-          if (ev.type === "text-delta" || ev.type === "thinking-delta" || ev.type === "start") {
-            if (ev.type !== "start") triggerAbort();
-          }
+          const started = performance.now();
+          abortController.abort(new Error("Mid-turn cancellation test"));
+          cleanup = waitForCancellationCleanup(runLiveCleanup({ "cancelled ACP prompt": async () => {
+            await liveSession.dispose();
+            harness.disposalAudit.assertSuccess(liveSession);
+          } }), CANCEL_CLEANUP_TIMEOUT_MS).then(() => Math.round(performance.now() - started));
+          void cleanup.catch(() => {});
         });
-        const fallbackAbortTimer = setTimeout(triggerAbort, 1_500);
 
         try {
           adapter.setModel(runtime.modelId);
           turn.attach(runtime);
-          runtime.mcpServer.setToolCallHandler(() => {
-            triggerAbort();
-          });
           const bridgeMessages = prepareBridgeMessages(context, true, 0, systemMessages);
           await turn.send({ model: selectedModel, options, messages: bridgeMessages });
           const cancelledMsg = await adapter.stream.result();
-          abortElapsedMs = abortStart > 0 ? Date.now() - abortStart : 0;
-
-          assert.equal(
-            cancelledMsg.stopReason,
-            "aborted",
-            `Expected stopReason="aborted", got ${cancelledMsg.stopReason} (${cancelledMsg.errorMessage ?? ""})`,
-          );
-          assert.ok(abortElapsedMs <= 5_000, `Expected cancellation within 5000ms, took ${abortElapsedMs}ms`);
+          signal.throwIfAborted();
+          requireScenario(cleanup, "No streamed update arrived while the ACP prompt was active.");
+          abortElapsedMs = await cleanup;
+          requireScenario(cancelledMsg.stopReason === "aborted", "The active turn did not report an aborted result.");
+          requireScenario(!runtime.proc.sessionClient.hasActivePrompt && !runtime.proc.isRunning,
+            "The cancelled ACP prompt or connection remained active after cleanup.");
         } finally {
-          clearTimeout(fallbackAbortTimer);
           unsub();
         }
-
-        // Wait briefly for asynchronous session disposal triggered by Turn.cancel()
-        await liveSession.dispose();
 
         // Recovery turn on the same sessionId
         const recoveryToken = `RECOVERED_${randomBytes(5).toString("hex")}`;
@@ -1190,22 +1105,38 @@ async function main(): Promise<void> {
           ],
         });
 
-        assert.equal(recovery.finalAssistant.stopReason, "stop");
-        assert.ok(
-          recovery.assistantText.includes(recoveryToken),
-          `Expected recovery turn to return ${recoveryToken}, got: ${recovery.assistantText}`,
-        );
+        requireScenario(recovery.finalAssistant.stopReason === "stop", "The recovery turn did not finish.");
+        requireScenario(recovery.assistantText.includes(recoveryToken), "The recovery turn did not return its token.");
       } finally {
         signal.removeEventListener("abort", forwardAbort);
-        await harness.registry.remove(sessionId);
+        const removal = runLiveCleanup({ "cancellation scenario session": () => harness.registry.remove(sessionId) });
+        // A deadline does not cancel removal, and the registry no longer owns a detached session.
+        harness.trackCleanup(() => removal);
+        await waitForCancellationCleanup(removal, CANCEL_CLEANUP_TIMEOUT_MS);
       }
 
-      return `aborted in ${abortElapsedMs}ms and recovered cleanly`;
+      return `active prompt cleaned up in ${abortElapsedMs}ms; recovery turn completed`;
     });
   } finally {
-    process.off("SIGINT", onSignal);
-    process.off("SIGTERM", onSignal);
-    await cleanup();
+    try {
+      await finishLiveCleanup(
+        () => harness.disposeAll(),
+        () => runLiveCleanup({
+          "temporary workspace": () => removeTempWorkspace(workspaceDir, tmpRoot),
+          "isolated app data": () => removeIsolatedAppDataDir(appDataDir, geminiHome),
+          ...(brokerRoot ? { "broker temp root": brokerRoot.remove } : {}),
+        }),
+        CANCEL_CLEANUP_TIMEOUT_MS,
+      );
+    } catch (error) {
+      results.push(cleanupFailureResult(error));
+    } finally {
+      if (originalTmpDir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = originalTmpDir;
+    }
+    for (const result of results) {
+      if (result.id === "cleanup") process.stderr.write(`${result.detail}\n`);
+    }
   }
 
   const table = formatLiveSummaryTable({
@@ -1215,10 +1146,38 @@ async function main(): Promise<void> {
     results,
   });
   process.stdout.write(`${table}\n`);
-  process.exit(computeExitCode(results));
+  return computeExitCode(results);
 }
 
-void main().catch((error) => {
-  process.stderr.write(`Fatal live runner error: ${redactSensitiveText(error instanceof Error ? error.message : String(error))}\n`);
-  process.exit(1);
-});
+function cleanupFailureResult(error: unknown): LiveCheckResult {
+  return { id: "cleanup", name: "Cleanup", status: "FAIL", durationMs: 0, detail: classifyLiveOutcome(error).reason };
+}
+
+async function main(): Promise<void> {
+  const shutdown = new AbortController();
+  let signalExitCode: number | undefined;
+  const onSignal = (code: number) => {
+    if (shutdown.signal.aborted) return;
+    signalExitCode = code;
+    shutdown.abort(new Error("Live run interrupted"));
+  };
+  const onInterrupt = () => onSignal(130);
+  const onTerminate = () => onSignal(143);
+  process.on("SIGINT", onInterrupt);
+  process.on("SIGTERM", onTerminate);
+
+  try {
+    const result = await runSuite(shutdown.signal);
+    process.exitCode = signalExitCode ?? result;
+  } catch (error) {
+    if (!shutdown.signal.aborted || error instanceof LiveCleanupError) {
+      process.stderr.write(`Fatal live runner error: ${classifyLiveOutcome(error).reason}\n`);
+    }
+    process.exitCode = signalExitCode ?? 1;
+  } finally {
+    process.off("SIGINT", onInterrupt);
+    process.off("SIGTERM", onTerminate);
+  }
+}
+
+await main();

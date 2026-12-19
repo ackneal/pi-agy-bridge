@@ -1,28 +1,42 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import * as acp from "@agentclientprotocol/sdk";
+import { BridgeIPC } from "../../src/extension/bridge/ipc.ts";
+import { LiveSessionRegistry } from "../../src/extension/session/session.ts";
+import { DEFAULT_AGY_PLUGIN_DIR, readPluginManifest } from "../../src/extension/discovery/plugin-install.ts";
 import { AuthenticationRequiredError, CompatibilityError } from "../../src/extension/shared/types.ts";
 import {
   LIVE_OPT_IN_SKIP_MESSAGE,
+  LIVE_PLUGIN_SKIP_MESSAGE,
+  LiveCleanupError,
+  LiveDisposalAudit,
   LiveInconclusiveError,
   LiveSkipError,
   assertSafeIsolatedAppDataDir,
   classifyLiveOutcome,
   computeExitCode,
   createIsolatedAppDataDir,
+  createLiveBrokerRoot,
   createSolidPng,
   createSolidPngBase64,
+  findOffloadedPayload,
+  finishLiveCleanup,
   formatLiveSummaryTable,
   isLiveTestOptedIn,
   redactSensitiveText,
   removeIsolatedAppDataDir,
   removeTempWorkspace,
+  requireInstalledLivePlugin,
+  runLiveCleanup,
+  waitForCancellationCleanup,
   type LiveCheckStatus,
 } from "./harness.ts";
 
@@ -167,6 +181,16 @@ describe("classifyLiveOutcome", () => {
       expectedStatus: "FAIL",
     },
     {
+      name: "assertion output cannot disguise a failure as an auth skip",
+      error: new assert.AssertionError({ message: "Unexpected output: authentication required" }),
+      expectedStatus: "FAIL",
+    },
+    {
+      name: "cleanup failure takes priority over an auth skip",
+      error: new AggregateError([new AuthenticationRequiredError()], "ACP preparation and cleanup failed"),
+      expectedStatus: "FAIL",
+    },
+    {
       name: "arbitrary workspace ENOENT fails hard (not missing agy)",
       error: Object.assign(new Error("ENOENT: no such file or directory, open '/tmp/ws/missing.txt'"), {
         code: "ENOENT",
@@ -177,12 +201,302 @@ describe("classifyLiveOutcome", () => {
 
   for (const row of cases) {
     test(row.name, () => {
-      const outcome = classifyLiveOutcome(row.error, { homeDir: "/Users/test" });
+      const outcome = classifyLiveOutcome(row.error);
       assert.equal(outcome.status, row.expectedStatus);
       assert.ok(!outcome.reason.includes("/Users/test"), `Expected home dir redaction in: ${outcome.reason}`);
     });
   }
 });
+
+test("classifies nested ACP diagnostics without printing an unknown credential format", () => {
+  const secret = "arbitrary-sensitive-provider-output";
+  const error = new acp.RequestError(-32000, `Authentication required: ${secret}`);
+  assert.deepEqual(classifyLiveOutcome(error), {
+    status: "SKIP", reason: "Sign in to Antigravity CLI before running live verification.",
+  });
+});
+
+describe("read-only installed plugin prerequisite", () => {
+  for (const row of [
+    { name: "absent", expected: false },
+    { name: "exact assets", expected: true },
+    { name: "same-version changed hook", expected: false },
+    { name: "extra legacy MCP config", expected: false },
+    { name: "symlink with matching contents", expected: false },
+  ]) {
+    test(row.name, async (t) => {
+      const home = await fs.mkdtemp(path.join(os.tmpdir(), "agy-live-plugin-test-"));
+      t.after(() => fs.rm(home, { recursive: true, force: true }));
+      const manifest = await readPluginManifest(path.join(DEFAULT_AGY_PLUGIN_DIR, "plugin.json"));
+      assert.ok(manifest);
+      const installed = path.join(home, ".gemini", "config", "plugins", manifest.name);
+      const hook = path.join(installed, "hooks", "gate-tools.js");
+      const legacy = path.join(installed, "mcp_config.json");
+      if (row.name !== "absent") await fs.cp(DEFAULT_AGY_PLUGIN_DIR, installed, { recursive: true });
+      if (row.name === "same-version changed hook") await fs.writeFile(hook, "stale");
+      if (row.name === "extra legacy MCP config") await fs.writeFile(legacy, "{}");
+      if (row.name === "symlink with matching contents") {
+        await fs.unlink(hook);
+        await fs.symlink(path.join(DEFAULT_AGY_PLUGIN_DIR, "hooks", "gate-tools.js"), hook);
+      }
+
+      const check = requireInstalledLivePlugin(DEFAULT_AGY_PLUGIN_DIR, home);
+      if (row.expected) await check;
+      else await assert.rejects(check, { name: "LiveSkipError", message: LIVE_PLUGIN_SKIP_MESSAGE });
+
+      if (row.name === "absent") await assert.rejects(fs.access(path.join(home, ".gemini")), { code: "ENOENT" });
+      if (row.name === "same-version changed hook") assert.equal(await fs.readFile(hook, "utf8"), "stale");
+      if (row.name === "extra legacy MCP config") assert.equal(await fs.readFile(legacy, "utf8"), "{}");
+      if (row.name === "symlink with matching contents") assert.ok((await fs.lstat(hook)).isSymbolicLink());
+    });
+  }
+});
+
+test("broker startup never changes the ordinary per-UID socket directory", { skip: !process.getuid }, async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-live-broker-test-"));
+  const original = process.env.TMPDIR;
+  let isolated: Awaited<ReturnType<typeof createLiveBrokerRoot>> | undefined;
+  const broker = new BridgeIPC([]);
+  try {
+    process.env.TMPDIR = tmp;
+    const uid = process.getuid!();
+    const ordinary = path.join(tmp, `pab-${uid}`);
+    await fs.mkdir(ordinary, { mode: 0o755 });
+    const mode = (await fs.stat(ordinary)).mode;
+    const orphan = path.join(ordinary, "0-dead.sock");
+    await fs.writeFile(orphan, "keep");
+
+    isolated = await createLiveBrokerRoot();
+    process.env.TMPDIR = isolated.root;
+    try {
+      await broker.start();
+    } catch (error) {
+      // Some offline sandboxes disallow listen after the real mkdir/chmod/orphan sweep.
+      assert.match(String(error), /listen (?:EPERM|EACCES)/);
+      t.diagnostic("Socket listen was blocked after isolated directory setup and orphan sweep.");
+    }
+
+    assert.equal(await fs.readFile(orphan, "utf8"), "keep");
+    assert.equal((await fs.stat(ordinary)).mode, mode);
+    assert.ok((await fs.stat(path.join(isolated.root, `pab-${uid}`))).isDirectory());
+  } finally {
+    if (original === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = original;
+    try {
+      await broker.close();
+    } finally {
+      await Promise.all([isolated?.remove(), fs.rm(tmp, { recursive: true, force: true })]);
+    }
+  }
+});
+
+test("live cleanup audit surfaces synthetic failures after the registry detaches the resources", async (t) => {
+  const audit = new LiveDisposalAudit();
+  const registry = new LiveSessionRegistry(audit.recordFailure);
+  const session = registry.getOrCreate("synthetic");
+  const broker = new BridgeIPC([]);
+  const close = t.mock.method(broker, "close", async () => { throw new Error("private broker error"); });
+  const abort = t.mock.fn(async () => { throw new Error("private process error"); });
+  session.setSession({ driver: "cli", isRunning: true, onRuntimeEvent: () => () => {},
+    serializeContextUpdate: () => "", submit: async () => {}, abort }, "key", broker);
+
+  const disposal = session.dispose();
+  await registry.remove(session.piSessionId);
+  await disposal;
+  await registry.disposeAll();
+
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(abort.mock.callCount(), 1);
+  assert.throws(() => audit.assertSuccess(session), { message: "Live cleanup failed: ACP process or Pi MCP broker." });
+  assert.throws(() => audit.assertSuccess(), { message: "Live cleanup failed: ACP process or Pi MCP broker." });
+});
+
+describe("offload payload evidence", () => {
+  for (const row of [
+    { name: "exact payload with a wrapper", content: (payload: string) => `wrapper\n${payload}`, matches: true },
+    { name: "tail alone", content: () => "tail-nonce", matches: false },
+    { name: "one changed payload byte", content: (payload: string) => `X${payload.slice(1)}`, matches: false },
+  ]) {
+    test(row.name, async (t) => {
+      const geminiHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-live-artifact-test-"));
+      t.after(() => fs.rm(geminiHome, { recursive: true, force: true }));
+      const appDataDir = createIsolatedAppDataDir("artifact-test");
+      const steps = path.join(geminiHome, appDataDir, "brain", "synthetic-id", ".system_generated", "steps", "0");
+      await fs.mkdir(steps, { recursive: true });
+      const file = path.join(steps, "output.txt");
+      const payload = `${"x".repeat(125_000)}\ntail-nonce`;
+      await fs.writeFile(file, row.content(payload));
+
+      const found = await findOffloadedPayload(geminiHome, appDataDir, "synthetic-id", payload);
+      assert.equal(found, row.matches ? await fs.realpath(file) : undefined);
+    });
+  }
+});
+
+describe("cancellation cleanup deadline", () => {
+  for (const row of [
+    { name: "settled cleanup", cleanup: () => Promise.resolve(), expected: undefined },
+    { name: "cleanup failure", cleanup: () => Promise.reject(new LiveCleanupError("Failed to stop ACP.")), expected: "Failed to stop ACP." },
+    { name: "pending cleanup", cleanup: () => new Promise<void>(() => {}), expected: "Cancelled ACP prompt cleanup exceeded its deadline." },
+  ]) {
+    test(row.name, async () => {
+      const cleanup = waitForCancellationCleanup(row.cleanup(), 10);
+      if (row.expected) await assert.rejects(cleanup, { message: row.expected });
+      else await cleanup;
+    });
+  }
+});
+
+for (const settles of [true, false]) {
+  test(`final cleanup ${settles ? "drains" : "retains resources for"} a detached session after its removal deadline`, async (t) => {
+    let releaseAbort!: () => void;
+    const abortGate = new Promise<void>((resolve) => { releaseAbort = resolve; });
+    const registry = new LiveSessionRegistry();
+    const session = registry.getOrCreate("delayed-removal");
+    const broker = new BridgeIPC([]);
+    const close = t.mock.method(broker, "close", async () => {});
+    session.setSession({ driver: "cli", isRunning: true, onRuntimeEvent: () => () => {},
+      serializeContextUpdate: () => "", submit: async () => {}, abort: () => abortGate }, "key", broker);
+
+    const removal = registry.remove(session.piSessionId);
+    try {
+      await assert.rejects(waitForCancellationCleanup(removal, 5), /exceeded its deadline/);
+      assert.equal(registry.get(session.piSessionId), undefined);
+      const removeFiles = t.mock.fn(async () => { assert.equal(close.mock.callCount(), 1); });
+      const finish = finishLiveCleanup(async () => {
+        await registry.disposeAll();
+        await removal;
+      }, removeFiles, settles ? 2000 : 5);
+      assert.equal(removeFiles.mock.callCount(), 0);
+
+      if (settles) {
+        releaseAbort();
+        await finish;
+      } else {
+        await assert.rejects(finish, /temporary resources were retained/);
+      }
+      assert.equal(removeFiles.mock.callCount(), settles ? 1 : 0);
+    } finally {
+      releaseAbort();
+      await removal;
+    }
+  });
+}
+
+test("cleanup attempts every task and reports only safe task labels", async () => {
+  const called: string[] = [];
+  await assert.rejects(runLiveCleanup({
+    connection: () => { throw new Error("sensitive error thrown synchronously"); },
+    workspace: async () => { throw new Error("private path"); },
+    appData: async () => { called.push("appData"); },
+  }), (error) => {
+    assert.ok(error instanceof LiveCleanupError);
+    assert.deepEqual(classifyLiveOutcome(error), { status: "FAIL", reason: "Live cleanup failed: connection, workspace." });
+    return true;
+  });
+  assert.deepEqual(called, ["appData"]);
+});
+
+for (const row of [
+  { name: "auth prerequisite is a prompt-free isolated ACP session", action: "auth", code: 0 },
+  { name: "rejects a reasoning update that resets the model", action: "reset", code: 1 },
+  { name: "SIGINT waits for isolated cleanup", action: "SIGINT", code: 130 },
+  { name: "SIGTERM waits for isolated cleanup", action: "SIGTERM", code: 143 },
+] as const) {
+  test(row.name, { skip: process.platform === "win32", timeout: 15_000 }, async (t) => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), "agy-live-runner-test-"));
+    t.after(() => fs.rm(home, { recursive: true, force: true }));
+    const manifest = await readPluginManifest(path.join(DEFAULT_AGY_PLUGIN_DIR, "plugin.json"));
+    assert.ok(manifest);
+    const signal = row.action === "SIGINT" || row.action === "SIGTERM" ? row.action : undefined;
+    await fs.cp(DEFAULT_AGY_PLUGIN_DIR, path.join(home, ".gemini", "config", "plugins", manifest.name), { recursive: true });
+    const bin = path.join(home, ".local", "bin");
+    const calls = path.join(home, "calls.jsonl");
+    const geminiHome = path.join(home, "gemini");
+    const artifacts = path.join(home, "debug");
+    const secret = "unknown-format-diagnostic-secret";
+    await fs.mkdir(bin, { recursive: true });
+    await fs.writeFile(path.join(bin, "agy"), `#!${process.execPath}
+const fs = require('node:fs');
+const log = (entry) => fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(entry) + '\\n');
+const args = process.argv.slice(2);
+log({ args, cwd: process.cwd(), debug: process.env.AGY_BRIDGE_DEBUG });
+if (args[0] === '--version') { console.log('1.2.3'); process.exit(0); }
+if (args[0] !== 'acp') process.exit(42);
+require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  const respond = (result) => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  const model = { id: 'model', name: 'Model', type: 'select', currentValue: 'gemini-3.8-flash',
+    options: [{ name: 'Flash', value: 'gemini-3.8-flash' }, { name: 'Other', value: 'gemini-other' }] };
+  const effort = { id: 'thought_level', name: 'Effort', type: 'select', currentValue: 'high',
+    options: [{ name: 'Low', value: 'low' }, { name: 'High', value: 'high' }] };
+  log({ method, params });
+  if (method === 'initialize') {
+    respond({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
+  } else if (method === 'session/new') {
+    console.error(${JSON.stringify(secret)});
+    if (${row.action === "auth"}) {
+      const error = { code: -32000, message: ${JSON.stringify(secret)} };
+      console.log(JSON.stringify({ jsonrpc: '2.0', id, error }));
+    } else if (${row.action === "reset"}) {
+      respond({ sessionId: 'synthetic', configOptions: [model, effort] });
+    }
+  } else if (method === ${JSON.stringify(acp.methods.agent.session.setConfigOption)}) {
+    if (params.configId === 'thought_level') {
+      model.currentValue = 'gemini-other';
+      effort.currentValue = 'low';
+    }
+    respond({ configOptions: [model, effort] });
+  }
+});
+`, { mode: 0o700 });
+
+    const child = spawn(process.execPath, ["--experimental-transform-types", liveRunnerPath], {
+      env: {
+        ...process.env, HOME: home, GEMINI_HOME: geminiHome, TMPDIR: home, AGY_LIVE_TEST: "1", AGY_LIVE_MODEL: "",
+        AGY_BRIDGE_DEBUG: "true", AGY_BRIDGE_DEBUG_DIR: artifacts,
+      },
+    });
+    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+    const closed = once(child, "close");
+    let output = "";
+    child.stdout.on("data", (chunk) => { output += chunk; });
+    child.stderr.on("data", (chunk) => { output += chunk; });
+    if (signal) {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if ((await fs.readFile(calls, "utf8").catch(() => "")).includes('"session/new"')) break;
+        await delay(25);
+      }
+      assert.match(await fs.readFile(calls, "utf8"), /session\/new/);
+      assert.ok(child.kill(signal));
+    }
+    assert.deepEqual(await closed, [row.code, null], output);
+
+    const entries = (await fs.readFile(calls, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    const [version, launch, initialize, sessionNew, ...later] = entries;
+    assert.equal(entries.length, row.action === "reset" ? 6 : 4);
+    assert.deepEqual(version.args, ["--version"]);
+    const appDataDir = launch.args[launch.args.indexOf("--app-data-dir") + 1];
+    assert.match(appDataDir, /^pi-agy-bridge-live-[a-f0-9]+$/);
+    assert.deepEqual(launch.args, ["acp", "--stdio", "--process-per-session", "--app-data-dir", appDataDir, "--agent", "pi-standalone"]);
+    assert.equal(launch.cwd, path.join(await fs.realpath(geminiHome), appDataDir));
+    assert.equal(launch.debug, "0");
+    assert.equal(initialize.method, "initialize");
+    assert.equal(sessionNew.method, "session/new");
+    if (row.action === "auth") assert.match(output, /Sign in to Antigravity CLI before running live verification/);
+    if (row.action === "reset") {
+      assert.deepEqual(later, [
+        { method: acp.methods.agent.session.setConfigOption, params: { sessionId: "synthetic", configId: "model", value: "gemini-3.8-flash" } },
+        { method: acp.methods.agent.session.setConfigOption, params: { sessionId: "synthetic", configId: "thought_level", value: "low" } },
+      ]);
+      assert.match(output, /Setting ACP reasoning reset the selected model/);
+    }
+    assert.ok(!output.includes(secret));
+    await assert.rejects(fs.access(artifacts), { code: "ENOENT" });
+    assert.deepEqual(await fs.readdir(geminiHome), []);
+    assert.ok(!(await fs.readdir(home)).some((entry) => entry.startsWith("pi-agy-bridge-live-ws-")));
+  });
+}
 
 describe("redactSensitiveText", () => {
   const homeDir = "/Users/alice";

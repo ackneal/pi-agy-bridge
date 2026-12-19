@@ -4,7 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { AGY_APP_DATA_DIR, resolveGeminiHome } from "../../src/extension/drivers/cwd.ts";
+import { readPluginManifest } from "../../src/extension/discovery/plugin-install.ts";
 import { isAuthRequiredError } from "../../src/extension/drivers/cli/auth.ts";
+import type { LiveSession } from "../../src/extension/session/session.ts";
 import { AuthenticationRequiredError, CompatibilityError } from "../../src/extension/shared/types.ts";
 
 export type LiveCheckStatus = "PASS" | "FAIL" | "INCONCLUSIVE" | "SKIP";
@@ -105,11 +107,135 @@ export async function removeTempWorkspace(workspaceDir: string, tmpRoot: string 
   await fs.rm(resolvedTarget, { recursive: true, force: true });
 }
 
+export async function createLiveBrokerRoot(): Promise<{ root: string; remove: () => Promise<void> }> {
+  const uid = process.getuid?.();
+  if (uid === undefined) throw new LiveSkipError("Live broker isolation requires a POSIX runtime.");
+
+  // AF_UNIX allows 103 bytes plus NUL on macOS. Include the broker's UID, PID and nonce.
+  const socketSuffix = path.join("pab-live-XXXXXX", `pab-${uid}`, `${process.pid}-000000000000.sock`);
+  const temporaryRoot = os.tmpdir();
+  const parent = Buffer.byteLength(path.join(temporaryRoot, socketSuffix)) <= 103 ? temporaryRoot : "/tmp";
+  const root = await fs.mkdtemp(path.join(parent, "pab-live-"));
+  return { root, remove: () => fs.rm(root, { recursive: true, force: true }) };
+}
+
 export class LiveSkipError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = "LiveSkipError";
   }
+}
+
+export const LIVE_PLUGIN_SKIP_MESSAGE =
+  "Install or refresh the bridge plugin from this checkout before running live verification. The live runner does not install plugins.";
+
+async function pluginAssetsMatch(source: string, installed: string): Promise<boolean> {
+  const [expected, actual] = await Promise.all([fs.lstat(source), fs.lstat(installed)]);
+  if (expected.isFile() && actual.isFile()) {
+    const [sourceBytes, installedBytes] = await Promise.all([fs.readFile(source), fs.readFile(installed)]);
+    return sourceBytes.equals(installedBytes);
+  }
+  if (!expected.isDirectory() || !actual.isDirectory()) return false;
+
+  const [sourceEntries, installedEntries] = await Promise.all([fs.readdir(source), fs.readdir(installed)]);
+  if (sourceEntries.length !== installedEntries.length || !sourceEntries.every((entry) => installedEntries.includes(entry))) {
+    return false;
+  }
+
+  const matches = await Promise.all(sourceEntries.map((entry) =>
+    pluginAssetsMatch(path.join(source, entry), path.join(installed, entry))));
+  return matches.every(Boolean);
+}
+
+export async function requireInstalledLivePlugin(pluginDir: string, homeDir = os.homedir()): Promise<void> {
+  const manifest = await readPluginManifest(path.join(pluginDir, "plugin.json"));
+  if (!manifest || !/^[A-Za-z0-9_-]+$/.test(manifest.name)) {
+    throw new Error("Live runner requires a valid source plugin manifest");
+  }
+
+  // Match the production installer location, even when GEMINI_HOME is overridden.
+  const installedDir = path.join(homeDir, ".gemini", "config", "plugins", manifest.name);
+  try {
+    if (await pluginAssetsMatch(pluginDir, installedDir)) return;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "EACCES" && code !== "EPERM") throw error;
+  }
+  throw new LiveSkipError(LIVE_PLUGIN_SKIP_MESSAGE);
+}
+
+export class LiveCleanupError extends Error {}
+
+export class LiveScenarioError extends Error {}
+
+export class LiveDisposalAudit {
+  private readonly failures = new Set<LiveSession>();
+
+  recordFailure = (session: LiveSession): void => {
+    this.failures.add(session);
+  };
+
+  assertSuccess(session?: LiveSession): void {
+    if (session ? this.failures.has(session) : this.failures.size > 0) {
+      throw new LiveCleanupError("Live cleanup failed: ACP process or Pi MCP broker.");
+    }
+  }
+}
+
+export async function findOffloadedPayload(
+  geminiHome: string,
+  appDataDir: string,
+  conversationId: string,
+  payload: string,
+): Promise<string | undefined> {
+  assertSafeIsolatedAppDataDir(appDataDir);
+  if (!/^[A-Za-z0-9_-]+$/.test(conversationId) || !payload) return undefined;
+
+  try {
+    const steps = path.join(await fs.realpath(geminiHome), appDataDir, "brain", conversationId, ".system_generated", "steps");
+    if (await fs.realpath(steps) !== steps) return undefined;
+    const entries = await fs.readdir(steps, { recursive: true, withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const file = path.join(entry.parentPath, entry.name);
+      if ((await fs.readFile(file)).includes(payload)) return file;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return undefined;
+}
+
+export async function runLiveCleanup(tasks: Record<string, () => Promise<unknown>>): Promise<void> {
+  const entries = Object.entries(tasks);
+  const results = await Promise.allSettled(entries.map(async ([, task]) => task()));
+  const failed = entries.filter((_, index) => results[index]?.status === "rejected").map(([name]) => name);
+  if (failed.length > 0) throw new LiveCleanupError(`Live cleanup failed: ${failed.join(", ")}.`);
+}
+
+export async function waitForCancellationCleanup(
+  cleanup: Promise<void>,
+  timeoutMs: number,
+  timeoutMessage = "Cancelled ACP prompt cleanup exceeded its deadline.",
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new LiveCleanupError(timeoutMessage)), timeoutMs);
+  });
+  try {
+    await Promise.race([cleanup, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function finishLiveCleanup(
+  dispose: () => Promise<void>,
+  remove: () => Promise<void>,
+  timeoutMs: number,
+): Promise<void> {
+  await waitForCancellationCleanup(dispose(), timeoutMs, "Live shutdown exceeded its deadline; temporary resources were retained.");
+  await remove();
 }
 
 export class LiveInconclusiveError extends Error {
@@ -203,56 +329,44 @@ const INCONCLUSIVE_RE = new RegExp([
 
 export function classifyLiveOutcome(
   error: unknown,
-  options: { homeDir?: string; geminiHome?: string } = {},
 ): { status: Exclude<LiveCheckStatus, "PASS">; reason: string } {
-  if (error instanceof LiveSkipError) {
-    return { status: "SKIP", reason: redactSensitiveText(error.message, options) };
+  if (error instanceof LiveCleanupError || error instanceof LiveScenarioError) {
+    return { status: "FAIL", reason: error.message };
   }
+  if (error instanceof LiveSkipError) return { status: "SKIP", reason: redactSensitiveText(error.message) };
   if (error instanceof LiveInconclusiveError) {
-    return { status: "INCONCLUSIVE", reason: redactSensitiveText(error.message, options) };
+    return { status: "INCONCLUSIVE", reason: redactSensitiveText(error.message) };
   }
 
+  // Use diagnostics to classify the result, not as output. Unknown secrets are not safely redactable.
   const { messages, codes, instances } = collectErrorChain(error);
   const combined = messages.join("\n");
-  const primary = messages[0] ?? String(error);
-
-  for (const item of instances) {
-    if (item instanceof AuthenticationRequiredError || isAuthRequiredError(item)) {
-      return { status: "SKIP", reason: redactSensitiveText(primary, options) };
-    }
-    if (item instanceof CompatibilityError && item.code === "BINARY_NOT_FOUND") {
-      return { status: "SKIP", reason: redactSensitiveText(primary, options) };
-    }
+  if (instances.some((item) => item instanceof AggregateError && /cleanup failed/i.test(item.message))) {
+    return { status: "FAIL", reason: "Antigravity resource cleanup failed." };
   }
-
-  if (MISSING_AGY_RE.test(combined)) {
-    return { status: "SKIP", reason: redactSensitiveText(primary, options) };
+  if (codes.includes("ERR_ASSERTION")) {
+    return { status: "FAIL", reason: "Scenario assertion failed; raw output withheld." };
   }
-
-  if (AUTH_REQUIRED_RE.test(combined)) {
-    return { status: "SKIP", reason: redactSensitiveText(primary, options) };
+  if (MISSING_AGY_RE.test(combined) || instances.some((item) =>
+    item instanceof CompatibilityError && item.code === "BINARY_NOT_FOUND")) {
+    return { status: "SKIP", reason: "Antigravity CLI executable not found." };
   }
-
+  if (AUTH_REQUIRED_RE.test(combined) || instances.some((item) =>
+    item instanceof AuthenticationRequiredError || isAuthRequiredError(item))) {
+    return { status: "SKIP", reason: "Sign in to Antigravity CLI before running live verification." };
+  }
   if (
     SANDBOX_PERMISSION_RE.test(combined) ||
     ((codes.includes("EPERM") || codes.includes("EACCES")) &&
       /(?:\blisten\b|\bbind\b|\.gemini|pi-agy-bridge-live-|\.sock\b|\/pab-\d+\/)/i.test(combined))
   ) {
-    const matchedLine = combined
-      .split(/[\r\n]+/)
-      .map((line) => line.trim())
-      .find((line) => SANDBOX_PERMISSION_RE.test(line));
-    const reason = matchedLine && !primary.includes(matchedLine)
-      ? `${primary} (${matchedLine})`
-      : primary;
-    return { status: "SKIP", reason: redactSensitiveText(reason, options) };
+    return { status: "SKIP", reason: "Antigravity could not access files or local sockets in this environment." };
   }
-
   if (INCONCLUSIVE_RE.test(combined)) {
-    return { status: "INCONCLUSIVE", reason: redactSensitiveText(primary, options) };
+    return { status: "INCONCLUSIVE", reason: "Antigravity quota, rate, or availability limit." };
   }
 
-  return { status: "FAIL", reason: redactSensitiveText(primary, options) };
+  return { status: "FAIL", reason: "Unexpected live runner or Antigravity error; raw diagnostics withheld." };
 }
 
 function escapeRegExp(value: string): string {
@@ -284,6 +398,10 @@ export function redactSensitiveText(
   output = output.replace(/\bAIza[0-9A-Za-z_-]{10,}/g, "AIza[REDACTED]");
 
   const homeDir = (options.homeDir ?? os.homedir()).trim().replace(/[/\\]+$/, "");
+  const geminiHome = (options.geminiHome ?? resolveGeminiHome()).trim().replace(/[/\\]+$/, "");
+  if (geminiHome.length > 1) {
+    output = output.replace(new RegExp(escapeRegExp(geminiHome), "g"), "$GEMINI_HOME");
+  }
   if (homeDir.length > 1) {
     output = output.replace(new RegExp(escapeRegExp(homeDir), "g"), "~");
   }
