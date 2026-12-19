@@ -151,15 +151,13 @@ export async function prepareRuntime(
   const startRuntime = async (conversationId?: string) => {
     const mcpServer = new BridgeIPC(tools, liveSession.id, liveSession.resources);
     let connection: Connection | null = null;
-    let proc: RuntimeSession | undefined;
 
     // A second close can succeed after a failed first attempt detached the broker.
     let closing: Promise<void> | undefined;
-    let stopping: Promise<void> | undefined;
     const closeBroker = () => closing ??= mcpServer.close();
-    const stopRuntime = () => stopping ??= proc?.abort() ?? connection?.dispose();
     const abortStartup = () => {
-      void Promise.allSettled([closeBroker(), stopRuntime(), connection?.dispose()]);
+      // There is no prompt to cancel yet. A session/cancel notification would race disposal.
+      void Promise.allSettled([closeBroker(), connection?.dispose()]);
     };
     options?.signal?.addEventListener("abort", abortStartup, { once: true });
 
@@ -192,7 +190,7 @@ export async function prepareRuntime(
         environment,
       });
 
-      proc = new RuntimeSession(
+      const proc = new RuntimeSession(
         connection,
         {
           cwd,
@@ -221,7 +219,7 @@ export async function prepareRuntime(
     } catch (error) {
       const failures: unknown[] = [];
       try { await closeBroker(); } catch (cleanupError) { failures.push(cleanupError); }
-      try { await stopRuntime(); } catch (cleanupError) { failures.push(cleanupError); }
+      try { await connection?.dispose(); } catch (cleanupError) { failures.push(cleanupError); }
       if (failures.length > 0) {
         throw new PreparationCleanupError([error, ...failures], "Antigravity ACP preparation and cleanup failed");
       }
