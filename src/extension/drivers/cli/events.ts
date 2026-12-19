@@ -1,10 +1,9 @@
-import os from "node:os";
 import path from "node:path";
 import type { SessionNotification, ToolCallUpdate } from "@agentclientprotocol/sdk";
 import type { PromptResponse, Usage } from "@agentclientprotocol/sdk/unstable";
 import type { RuntimeEvent } from "../types.ts";
-import { expandHome } from "../../shared/paths.ts";
-import { isRegisteredPiMcpTool, PI_MCP_SERVER } from "../mcp-identity.ts";
+import { AGY_APP_DATA_DIR, resolveGeminiHome } from "../cwd.ts";
+import { isRegisteredPiMcpTool, parseEagerPiMcpToolName, PI_EAGER_MCP_PREFIX, PI_MCP_SERVER } from "../mcp-identity.ts";
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -41,15 +40,16 @@ function mapUsage(raw: Usage | null | undefined): Extract<RuntimeEvent, { type: 
   };
 }
 
-function isAllowedNativeTool(call: ToolCallUpdate, sessionId: string): boolean {
+function isAllowedNativeTool(call: ToolCallUpdate, sessionId: string, appDataDir: string): boolean {
   const name = call.title ?? call.name ?? call.kind;
   if (typeof name !== "string") return false;
 
   const normalized = name.trim().toLowerCase();
   const nativeTitle = normalized === "read_file" || normalized === "running read_file";
 
-  // CLI replaces read_file's tool title with the artifact's display path.
-  if (!/^[A-Za-z0-9_-]+$/.test(sessionId) || call._meta?.mcp !== undefined ||
+  // CLI replaces read_file's tool title with the artifact's display path (relative to cwd or root).
+  if (!/^[A-Za-z0-9_-]+$/.test(sessionId) || !/^[A-Za-z0-9._-]+$/.test(appDataDir) ||
+    appDataDir === "." || appDataDir === ".." || call._meta?.mcp !== undefined ||
     call.name != null && call.name !== "read_file" || call.kind != null && call.kind !== "read" ||
     !record(call.rawInput) || typeof call.rawInput.Path !== "string" ||
     "ServerName" in call.rawInput || "ToolName" in call.rawInput) return false;
@@ -57,24 +57,48 @@ function isAllowedNativeTool(call: ToolCallUpdate, sessionId: string): boolean {
   const target = call.rawInput.Path;
   if (!path.isAbsolute(target) || target.includes("\0") || path.resolve(target) !== target) return false;
 
-  const home = expandHome(process.env.GEMINI_HOME || path.join(os.homedir(), ".gemini"));
-  const root = path.resolve(home, "antigravity-cli");
+  const root = path.resolve(resolveGeminiHome(), appDataDir);
   const steps = path.join(root, "brain", sessionId, ".system_generated", "steps");
-  const mcp = path.join(root, "mcp", PI_MCP_SERVER);
 
   const relativeSteps = path.relative(steps, target);
   const isStepArtifact = relativeSteps !== "" && relativeSteps !== ".." && !relativeSteps.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeSteps);
+  if (!isStepArtifact) return false;
 
-  const relativeMcp = path.relative(mcp, target);
-  const isMcpSchema = target.endsWith(".json") &&
-    relativeMcp !== "" && relativeMcp !== ".." && !relativeMcp.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeMcp);
-
-  if (!isStepArtifact && !isMcpSchema) return false;
-
-  return nativeTitle || call.title === `File ${path.relative(root, target)}`;
+  if (nativeTitle || call.title === `File ${path.relative(root, target)}`) return true;
+  if (typeof call.title === "string" && call.title.startsWith("File ")) {
+    const displayed = call.title.slice("File ".length);
+    return !displayed.includes("\0") && path.posix.normalize(displayed.replaceAll("\\", "/")).endsWith(
+      `/${appDataDir}/brain/${sessionId}/.system_generated/steps/${relativeSteps.split(path.sep).join("/")}`
+    );
+  }
+  return false;
 }
 
-function getMcpCall(call: ToolCallUpdate): { server: string; tool: string; args: unknown; displayTool: string | undefined } | undefined {
+function getEagerMcpCall(call: ToolCallUpdate): { server: string; tool: string; args: unknown; displayTool: string | undefined } | undefined {
+  const fromName = parseEagerPiMcpToolName(call.name);
+  const normalizedTitle = call.title?.trim().replace(/^(?:run|running)\s+/i, "");
+  const fromTitle = parseEagerPiMcpToolName(normalizedTitle);
+  const identity = fromName ?? fromTitle;
+  if (!identity) return undefined;
+
+  let displayTool: string | undefined;
+  if (typeof normalizedTitle === "string") {
+    if (normalizedTitle.startsWith(PI_EAGER_MCP_PREFIX)) {
+      displayTool = normalizedTitle.slice(PI_EAGER_MCP_PREFIX.length);
+    } else if (call.name?.startsWith(PI_EAGER_MCP_PREFIX)) {
+      displayTool = undefined;
+    }
+  }
+
+  return {
+    server: identity.server,
+    tool: identity.tool,
+    args: call.rawInput,
+    displayTool,
+  };
+}
+
+function getWrappedMcpCall(call: ToolCallUpdate): { server: string; tool: string; args: unknown; displayTool: string | undefined } | undefined {
   if (!record(call.rawInput)) return undefined;
 
   const { ServerName: server, ToolName: tool } = call.rawInput;
@@ -85,6 +109,10 @@ function getMcpCall(call: ToolCallUpdate): { server: string; tool: string; args:
   if (call.name !== "call_mcp_tool" && title !== "call_mcp_tool" && displayTool === undefined) return undefined;
 
   return { server, tool, args: "Arguments" in call.rawInput ? call.rawInput.Arguments : call.rawInput, displayTool };
+}
+
+function getMcpCall(call: ToolCallUpdate): { server: string; tool: string; args: unknown; displayTool: string | undefined } | undefined {
+  return getWrappedMcpCall(call) ?? getEagerMcpCall(call);
 }
 
 type ObservedCall = {
@@ -101,10 +129,16 @@ export class EventProcessor {
 
   private readonly sessionId: string;
   private readonly allowedToolNames: ReadonlySet<string>;
+  private readonly appDataDir: string;
 
-  constructor(sessionId: string, allowedToolNames: ReadonlySet<string> = new Set()) {
+  constructor(
+    sessionId: string,
+    allowedToolNames: ReadonlySet<string> = new Set(),
+    appDataDir: string = AGY_APP_DATA_DIR,
+  ) {
     this.sessionId = sessionId;
     this.allowedToolNames = new Set(allowedToolNames);
+    this.appDataDir = appDataDir;
   }
 
   process(notification: SessionNotification, source: "live" | "replay", emit: (event: RuntimeEvent) => void): void {
@@ -177,19 +211,19 @@ export class EventProcessor {
       return;
     }
 
-    const wrapped = getMcpCall(call);
-    if (wrapped) {
-      if (!isRegisteredPiMcpTool(wrapped, this.allowedToolNames) ||
-        wrapped.displayTool !== undefined && wrapped.displayTool !== wrapped.tool ||
-        record(mcp) && (mcp.server !== undefined && mcp.server !== wrapped.server ||
-          mcp.tool !== undefined && mcp.tool !== wrapped.tool)) {
+    const identified = getMcpCall(call);
+    if (identified) {
+      if (!isRegisteredPiMcpTool(identified, this.allowedToolNames) ||
+        identified.displayTool !== undefined && identified.displayTool !== identified.tool ||
+        record(mcp) && (mcp.server !== undefined && mcp.server !== identified.server ||
+          mcp.tool !== undefined && mcp.tool !== identified.tool)) {
         this.warn(call, emit);
       }
       return;
     }
 
     if (isRegisteredPiMcpTool(mcp, this.allowedToolNames)) return;
-    if (isAllowedNativeTool(call, this.sessionId)) return;
+    if (isAllowedNativeTool(call, this.sessionId, this.appDataDir)) return;
     if (final && (call.title !== undefined || call.kind !== undefined || call.rawInput !== undefined || call._meta !== undefined || call.name !== undefined)) {
       this.warn(call, emit);
     }
@@ -201,11 +235,11 @@ export class EventProcessor {
     if (entry) entry.warned = true;
 
     const mcp = call._meta?.mcp;
-    const wrapped = getMcpCall(call);
+    const identified = getMcpCall(call);
     const name = record(mcp) && typeof mcp.tool === "string"
-      ? mcp.tool : wrapped?.tool ?? (call.name?.trim() || "unknown tool");
+      ? mcp.tool : identified?.tool ?? (call.name?.trim() || "unknown tool");
     const args = record(mcp) && record(call.rawInput) && record(call.rawInput.arguments)
-      ? call.rawInput.arguments : wrapped ? wrapped.args : call.rawInput;
+      ? call.rawInput.arguments : identified ? identified.args : call.rawInput;
     emit({ type: "tool-warning", name, args, status: call.status ?? "unknown" });
   }
 

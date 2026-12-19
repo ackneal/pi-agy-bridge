@@ -1,15 +1,16 @@
-import { homedir } from "node:os";
 import { resolve } from "node:path";
-import type { ContentBlock, SessionConfigOption, SessionNotification } from "@agentclientprotocol/sdk";
+import type { ContentBlock, RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption, SessionNotification } from "@agentclientprotocol/sdk";
 import * as acp from "@agentclientprotocol/sdk";
 import type { Message, TextContent } from "@earendil-works/pi-ai";
+import type { McpLaunchDescriptor } from "../../bridge/mcp-launch.ts";
 import type { BridgeMessage, DriverSession, DriverSubmission, RuntimeEvent } from "../types.ts";
 import type { Connection } from "./connection.ts";
+import { AGY_APP_DATA_DIR, resolveGeminiHome } from "../cwd.ts";
 import { EventProcessor } from "./events.ts";
 import { formatFailureMessage } from "../failure.ts";
+import { isRegisteredPiMcpTool, parseEagerPiMcpToolName, PI_EAGER_MCP_PREFIX, PI_MCP_SERVER } from "../mcp-identity.ts";
 import { debugArtifact, debugLog } from "../../shared/debug.ts";
 import { serializeContextUpdate } from "../../provider/context-prompt.ts";
-import { expandHome } from "../../shared/paths.ts";
 import { readLastCallUsage } from "../transcript-usage.ts";
 
 type SessionRequests = {
@@ -23,6 +24,7 @@ type SessionRequests = {
 export interface RuntimeConnection extends Pick<Connection, "start" | "isRunning" | "notify" | "dispose"> {
   request<M extends keyof SessionRequests>(method: M, params: SessionRequests[M][0]): Promise<SessionRequests[M][1]>;
   onSessionUpdate(handler: (notification: SessionNotification) => void | Promise<void>): () => void;
+  onPermissionRequest?: (handler: (request: RequestPermissionRequest) => RequestPermissionResponse | Promise<RequestPermissionResponse>) => () => void;
   onClose?: (handler: (error: unknown) => void) => () => void;
 }
 
@@ -36,8 +38,38 @@ export interface AcpSessionClientOptions {
   sessionId?: string | undefined;
   systemPrompt?: string | undefined;
   standalone?: boolean | undefined;
+  mcp?: McpLaunchDescriptor | undefined;
+  appDataDir?: string | undefined;
   onUpdate: (notification: SessionNotification) => void | Promise<void>;
+  onPermission?: ((request: RequestPermissionRequest) => RequestPermissionResponse | Promise<RequestPermissionResponse>) | undefined;
   onClose?: (error: unknown) => void;
+}
+
+export function authorizePiMcpPermission(
+  request: RequestPermissionRequest,
+  sessionId: string | undefined,
+  allowedToolNames: ReadonlySet<string>,
+): RequestPermissionResponse {
+  const cancelled: RequestPermissionResponse = { outcome: { outcome: "cancelled" } };
+  if (!sessionId || request.sessionId !== sessionId) return cancelled;
+
+  const call = request.toolCall;
+  if (!call || (call.kind !== undefined && call.kind !== null && call.kind !== "other")) return cancelled;
+
+  const fromName = parseEagerPiMcpToolName(call.name);
+  const normalizedTitle = call.title?.trim().replace(/^(?:run|running)\s+/i, "");
+  const fromTitle = parseEagerPiMcpToolName(normalizedTitle);
+  const identity = fromName ?? fromTitle ?? (isRegisteredPiMcpTool(call._meta?.mcp, allowedToolNames) ? call._meta.mcp : undefined);
+  if (!identity || !isRegisteredPiMcpTool(identity, allowedToolNames)) return cancelled;
+  if (fromName && fromTitle && fromName.tool !== fromTitle.tool) return cancelled;
+  if (typeof normalizedTitle === "string" && normalizedTitle.startsWith(PI_EAGER_MCP_PREFIX) &&
+    normalizedTitle.slice(PI_EAGER_MCP_PREFIX.length) !== identity.tool) return cancelled;
+  if (call.rawInput !== undefined && (call.rawInput === null || typeof call.rawInput !== "object" || Array.isArray(call.rawInput))) {
+    return cancelled;
+  }
+
+  const allow = request.options.find((item) => item.kind === "allow_once");
+  return allow ? { outcome: { outcome: "selected", optionId: allow.optionId } } : cancelled;
 }
 
 export class AcpSessionClient {
@@ -49,6 +81,7 @@ export class AcpSessionClient {
   private preparing = true;
   private preparation: Promise<void> | undefined;
   private readonly unsubscribe: () => void;
+  private readonly unsubscribePermission: (() => void) | undefined;
   private readonly unsubscribeClose: (() => void) | undefined;
 
   constructor(options: AcpSessionClientOptions) {
@@ -59,6 +92,12 @@ export class AcpSessionClient {
       if (!this.preparing && notification.sessionId === this.sessionId) {
         return options.onUpdate(notification);
       }
+    });
+    this.unsubscribePermission = this.connection.onPermissionRequest?.((request) => {
+      if (!this.preparing && this.activePrompt && request.sessionId === this.sessionId && options.onPermission) {
+        return options.onPermission(request);
+      }
+      return { outcome: { outcome: "cancelled" } };
     });
     this.unsubscribeClose = this.connection.onClose?.((error) => {
       options.onClose?.(error);
@@ -105,15 +144,18 @@ export class AcpSessionClient {
     const initialized = await this.connection.start(signal);
     signal?.throwIfAborted();
 
+    const mcpServers: acp.NewSessionRequest["mcpServers"] = !this.options.standalone && this.options.mcp
+      ? [{ name: PI_MCP_SERVER, command: this.options.mcp.command, args: this.options.mcp.args, env: [] }]
+      : [];
     const antigravityMeta: Record<string, unknown> = {
-      enabledTools: this.options.standalone ? [] : ["read_file"],
+      ...(mcpServers.length > 0 ? { eagerMcpServers: [PI_MCP_SERVER] } : {}),
       ...(this.options.systemPrompt !== undefined ? { systemPrompt: { append: this.options.systemPrompt } } : {}),
     };
 
     const params: acp.NewSessionRequest = {
       cwd: this.options.cwd,
-      mcpServers: [],
-      _meta: { antigravity: antigravityMeta },
+      mcpServers,
+      ...(Object.keys(antigravityMeta).length > 0 ? { _meta: { antigravity: antigravityMeta } } : {}),
     };
 
     if (this.options.sessionId) {
@@ -214,6 +256,7 @@ export class AcpSessionClient {
 
   dispose(): Promise<void> {
     this.unsubscribe();
+    this.unsubscribePermission?.();
     this.unsubscribeClose?.();
     return this.connection.dispose();
   }
@@ -277,24 +320,27 @@ export class RuntimeSession implements DriverSession {
   readonly compatibilityKey: string | undefined;
   private eventProcessor: EventProcessor | undefined;
   private readonly allowedToolNames: ReadonlySet<string>;
+  private readonly appDataDir: string;
   private readonly listeners = new Set<(event: RuntimeEvent) => void>();
   private submitting = false;
   private completion: Promise<void> | undefined;
   private failure: Promise<void> | undefined;
-  private readonly home = resolve(expandHome(process.env.GEMINI_HOME || `${homedir()}/.gemini`));
+  private readonly home = resolve(resolveGeminiHome());
 
   constructor(
     connection: RuntimeConnection,
-    readonly options: Omit<AcpSessionClientOptions, "connection" | "onUpdate">,
+    readonly options: Omit<AcpSessionClientOptions, "connection" | "onUpdate" | "onPermission">,
     allowedToolNames: ReadonlySet<string> = new Set(),
     compatibilityKey?: string,
   ) {
     this.compatibilityKey = compatibilityKey;
     this.allowedToolNames = allowedToolNames;
+    this.appDataDir = options.appDataDir ?? AGY_APP_DATA_DIR;
 
     this.sessionClient = new AcpSessionClient({
       ...options,
       connection,
+      onPermission: (request) => authorizePiMcpPermission(request, this.sessionClient.isRunning ? this.sessionClient.id : undefined, this.allowedToolNames),
       onClose: (error) => {
         if (!this.completion) {
           this.completion = this.fail(error);
@@ -316,7 +362,7 @@ export class RuntimeSession implements DriverSession {
 
   async prepare(signal?: AbortSignal): Promise<void> {
     await this.sessionClient.prepare(signal);
-    this.eventProcessor = new EventProcessor(this.sessionClient.id, this.allowedToolNames);
+    this.eventProcessor = new EventProcessor(this.sessionClient.id, this.allowedToolNames, this.appDataDir);
   }
 
   private emit = (event: RuntimeEvent): void => {
@@ -388,7 +434,7 @@ export class RuntimeSession implements DriverSession {
       });
 
       const priorUsage = this.options.standalone ? undefined
-        : await readLastCallUsage(this.home, "cli", this.sessionClient.id);
+        : await readLastCallUsage(this.home, this.sessionClient.id, this.appDataDir);
       const startedAt = Math.floor(Date.now() / 1000) * 1000;
       if (!input.beforeInput()) return;
 
@@ -398,7 +444,7 @@ export class RuntimeSession implements DriverSession {
       this.completion = this.sessionClient.prompt(prompt).then(async (response) => {
         const completedAt = Date.now();
         const lastCall = response.stopReason === "end_turn" && !this.options.standalone
-          ? await readLastCallUsage(this.home, "cli", this.sessionClient.id)
+          ? await readLastCallUsage(this.home, this.sessionClient.id, this.appDataDir)
           : undefined;
         const fresh = lastCall && lastCall.timestamp >= startedAt && lastCall.timestamp <= completedAt &&
           (!priorUsage || lastCall.step > priorUsage.step);

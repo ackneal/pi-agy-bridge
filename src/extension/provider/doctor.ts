@@ -4,11 +4,10 @@ import path from "node:path";
 import { DEFAULT_AGY_PLUGIN_DIR, readPluginManifest, resolveMcpEntrypoint } from "../discovery/plugin-install.ts";
 import { formatDoctorQuotaLines, type AgyUsage } from "../runtime/usage.ts";
 import { validateAgyVersion } from "../runtime/version.ts";
-import { readVersion } from "../drivers/acp/version.ts";
 import type { DriverFailure, DriverId } from "../drivers/types.ts";
 
 export interface DoctorOptions {
-  driver: DriverId;
+  driver?: DriverId | undefined;
   executable?: string | undefined;
   pluginDir?: string | undefined;
   models?: readonly unknown[] | undefined;
@@ -25,59 +24,55 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Read-only checks; the only subprocess is the selected executable's --version. */
+/** Read-only checks; the only subprocess is the executable's --version. */
 export async function collectDoctorReport(options: DoctorOptions): Promise<string> {
-  const label = options.driver === "cli" ? "Antigravity CLI" : "Antigravity ACP";
+  const label = "Antigravity CLI";
   let runtimeLine: string;
   try {
     if (!options.executable?.trim()) throw new Error("Executable not found");
-    const version = options.driver === "cli"
-      ? (await validateAgyVersion(options.executable)).version
-      : await readVersion(options.executable);
+    const { version } = await validateAgyVersion(options.executable);
     runtimeLine = `  ✓ ${label}${version ? ` ${version}` : ""}`;
   } catch (error) {
     runtimeLine = `  ✗ ${label} error${options.executable ? ` (${options.executable})` : ""}: ${message(error)}`;
   }
 
   const pluginLines: string[] = [];
-  if (options.driver === "cli") {
-    const pluginDir = options.pluginDir ?? DEFAULT_AGY_PLUGIN_DIR;
-    try {
-      const source = await readPluginManifest(path.join(path.resolve(pluginDir), "plugin.json"));
-      if (!source) throw new Error(`Bundled plugin manifest not found: ${pluginDir}`);
-      const target = path.join(os.homedir(), ".gemini", "config", "plugins", source.name);
-      const installed = await readPluginManifest(path.join(target, "plugin.json"));
-      if (!installed) {
-        pluginLines.push(
-          `  ! Plugin ${source.name} not installed (bundled ${source.version}) — ${target}`,
-          "    Will install automatically on next Antigravity CLI use."
-        );
-      } else if (installed.version === source.version) {
-        runtimeLine += ` (Plugin ${installed.version})`;
-      } else {
-        pluginLines.push(
-          `  ! Plugin ${source.name} ${installed.version} -> bundled ${source.version} — ${target}`,
-          "    Will update automatically on next Antigravity CLI use."
-        );
-      }
-    } catch (error) {
-      pluginLines.push(`  ✗ Plugin error: ${message(error)}`);
+  const pluginDir = options.pluginDir ?? DEFAULT_AGY_PLUGIN_DIR;
+  try {
+    const source = await readPluginManifest(path.join(path.resolve(pluginDir), "plugin.json"));
+    if (!source) throw new Error(`Bundled plugin manifest not found: ${pluginDir}`);
+    const target = path.join(os.homedir(), ".gemini", "config", "plugins", source.name);
+    const installed = await readPluginManifest(path.join(target, "plugin.json"));
+    if (!installed) {
+      pluginLines.push(
+        `  ! Plugin ${source.name} not installed (bundled ${source.version}) — ${target}`,
+        "    Will install automatically on next Antigravity CLI use."
+      );
+    } else if (installed.version === source.version) {
+      runtimeLine += ` (Plugin ${installed.version})`;
+    } else {
+      pluginLines.push(
+        `  ! Plugin ${source.name} ${installed.version} -> bundled ${source.version} — ${target}`,
+        "    Will update automatically on next Antigravity CLI use."
+      );
     }
+  } catch (error) {
+    pluginLines.push(`  ✗ Plugin error: ${message(error)}`);
   }
 
   const lines = ["agy-bridge doctor", "", "Runtime", runtimeLine, ...pluginLines];
 
   try {
     const { nodePath, entrypointPath } = resolveMcpEntrypoint();
-    for (const [label, file] of [
+    for (const [entryLabel, file] of [
       [`Node ${process.version}`, nodePath],
       ["Pi MCP bridge entrypoint", entrypointPath],
     ] as const) {
       try {
         await fs.access(file);
-        lines.push(`  ✓ ${label}${label === "Pi MCP bridge entrypoint" ? " found" : ""}`);
+        lines.push(`  ✓ ${entryLabel}${entryLabel === "Pi MCP bridge entrypoint" ? " found" : ""}`);
       } catch (error) {
-        lines.push(`  ✗ ${label} error (${file}): ${message(error)}`);
+        lines.push(`  ✗ ${entryLabel} error (${file}): ${message(error)}`);
       }
     }
   } catch (error) {
@@ -113,8 +108,8 @@ export async function collectDoctorReport(options: DoctorOptions): Promise<strin
   const activeFailures = failures.filter((entry): entry is [typeof entry[0], DriverFailure] => entry[1] !== undefined);
   if (activeFailures.length > 0) {
     lines.push("", "Errors");
-    for (const [label, failure] of activeFailures) {
-      lines.push(`  ! ${label} (${failure.time}): ${failure.message}`);
+    for (const [failureLabel, failure] of activeFailures) {
+      lines.push(`  ! ${failureLabel} (${failure.time}): ${failure.message}`);
     }
   }
 

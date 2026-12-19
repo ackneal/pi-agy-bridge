@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isRegisteredPiMcpTool } from "./mcp-identity.ts";
+import { isRegisteredPiMcpTool, parseEagerPiMcpToolName } from "./mcp-identity.ts";
 
 for (const row of [
   { name: "registered read", identity: { server: "pi-agy-bridge_pi", tool: "read" }, expected: true },
@@ -21,5 +21,18 @@ for (const row of [
     const registered = isRegisteredPiMcpTool(row.identity, allowed);
 
     assert.equal(registered, row.expected);
+  });
+}
+
+for (const row of [
+  { name: "eager read", input: "mcp_pi-agy-bridge_pi_read", expected: { server: "pi-agy-bridge_pi", tool: "read" } },
+  { name: "eager underscored tool", input: "mcp_pi-agy-bridge_pi_team_board_post", expected: { server: "pi-agy-bridge_pi", tool: "team_board_post" } },
+  { name: "bare prefix rejected", input: "mcp_pi-agy-bridge_pi_", expected: undefined },
+  { name: "foreign server rejected", input: "mcp_other_read", expected: undefined },
+  { name: "native read_file rejected", input: "read_file", expected: undefined },
+  { name: "non-string rejected", input: 42, expected: undefined },
+]) {
+  test(`parseEagerPiMcpToolName: ${row.name}`, () => {
+    assert.deepEqual(parseEagerPiMcpToolName(row.input), row.expected);
   });
 }

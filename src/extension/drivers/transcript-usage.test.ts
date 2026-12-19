@@ -32,7 +32,7 @@ type Case = {
   name: string;
   content?: string;
   result?: ReturnType<typeof expected>;
-  driver?: "cli" | "acp";
+  appDataDir?: string;
   sessionId?: string;
   file?: "directory" | "symlink";
   append?: string;
@@ -42,7 +42,7 @@ type Case = {
 
 const cases: Case[] = [
   { name: "two calls total 15355 but last call is 9195", content: jsonl(first, model), result: expected() },
-  { name: "ACP uses its own transcript", driver: "acp", content: jsonl(model), result: expected() },
+  { name: "custom appDataDir uses its own transcript", appDataDir: "pi-agy-bridge-live-1", content: jsonl(model), result: expected() },
   {
     name: "input is uncached and cache read is added for last total 64228",
     content: jsonl(first, { ...model, input_tokens: 10000, cache_read_tokens: 53000, output_tokens: 1228 }),
@@ -108,6 +108,9 @@ const cases: Case[] = [
   ...["", ".", "..", "../session", "a/b", "a\\b", "/session", "a\0b", "a%2fb"].map((sessionId) => ({
     name: `unsafe session id ${JSON.stringify(sessionId)}`, sessionId, content: jsonl(model),
   })),
+  ...["", ".", "..", "../app", "a/b", "a\\b", "/app", "a\0b"].map((appDataDir) => ({
+    name: `unsafe appDataDir ${JSON.stringify(appDataDir)}`, appDataDir, content: jsonl(model),
+  })),
   ...[
     { status: "RUNNING" },
     { status: "ERROR" },
@@ -142,11 +145,12 @@ for (const entry of cases) {
   test(`readLastCallUsage: ${entry.name}`, async (t) => {
     const home = await mkdtemp(path.join(os.tmpdir(), "agy-transcript-usage-"));
     t.after(() => rm(home, { recursive: true, force: true }));
-    const driver = entry.driver ?? "cli";
+    const appDataDir = entry.appDataDir ?? "pi-agy-bridge";
     const sessionId = entry.sessionId ?? "session_1-2";
     // Plant a readable transcript at the unsafe path too, so a missing file cannot hide missing validation.
     const fixtureSession = sessionId.includes("\0") ? "session_1-2" : sessionId;
-    const filename = path.join(home, `antigravity-${driver}`, "brain", fixtureSession, ".system_generated", "logs", "transcript.jsonl");
+    const fixtureAppDir = appDataDir.includes("\0") || !appDataDir ? "pi-agy-bridge" : appDataDir;
+    const filename = path.join(home, fixtureAppDir, "brain", fixtureSession, ".system_generated", "logs", "transcript.jsonl");
     await mkdir(path.dirname(filename), { recursive: true });
     if (entry.file === "directory") {
       await mkdir(filename);
@@ -158,16 +162,16 @@ for (const entry of cases) {
       await writeFile(filename, entry.content);
     }
 
-    const result = await readLastCallUsage(home, driver, sessionId);
+    const result = await readLastCallUsage(home, sessionId, appDataDir);
 
     assert.deepEqual(result, entry.otherHome ? expected() : entry.result);
     if (entry.otherHome) {
-      assert.equal(await readLastCallUsage(path.join(home, "other-home"), driver, sessionId), undefined);
+      assert.equal(await readLastCallUsage(path.join(home, "other-home"), sessionId, appDataDir), undefined);
     }
     if (entry.append !== undefined) {
-      assert.deepEqual(await readLastCallUsage(home, driver, sessionId), entry.result);
+      assert.deepEqual(await readLastCallUsage(home, sessionId, appDataDir), entry.result);
       await appendFile(filename, entry.append);
-      assert.deepEqual(await readLastCallUsage(home, driver, sessionId), entry.nextResult);
+      assert.deepEqual(await readLastCallUsage(home, sessionId, appDataDir), entry.nextResult);
     }
   });
 }

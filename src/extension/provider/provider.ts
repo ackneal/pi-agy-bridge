@@ -21,18 +21,15 @@ import {
 import { RuntimeSessionStore, RuntimeSessionSync } from "../session/state.ts";
 import type { AgyUsage } from "../runtime/usage.ts";
 import { createBridgeDriver } from "../drivers/driver.ts";
-import { Driver as CliDriver } from "../drivers/cli/driver.ts";
-import { DEFAULT_AGY_PLUGIN_DIR } from "../discovery/plugin-install.ts";
-import type { BridgeDriver, DriverFailure, DriverId } from "../drivers/types.ts";
+import type { BridgeDriver, DriverFailure } from "../drivers/types.ts";
 import { debugArtifact, debugLog } from "../shared/debug.ts";
 import { AgyAuthentication, getAgyBridgeAuthEnvironment, isAgyBridgeEnabled } from "./auth.ts";
 import { synchronizeAgyAuthentication } from "./auth-sync.ts";
 import { collectDoctorReport, type DoctorOptions } from "./doctor.ts";
-import { AcpInstallationProgress } from "./installation-progress.ts";
+import { cleanupLegacyManagedAcpCache } from "./legacy-acp-cleanup.ts";
 import { ProgressStatus } from "./progress.ts";
 import { prepareBridgeMessages, prepareSystemMessages } from "./context-prompt.ts";
 import { SessionMode, type ContentPart } from "../drivers/types.ts";
-import { resolveRelease } from "../drivers/acp/release.ts";
 
 export function streamProvider(
   model: Model<any>,
@@ -173,13 +170,13 @@ export class Bridge {
   private readonly pi: ExtensionAPI;
   private ui: ExtensionContext["ui"] | undefined;
   private readonly progressStatus = new ProgressStatus();
-  private readonly installationProgress = new AcpInstallationProgress(() => this.ui, undefined, this.progressStatus);
   private models: AnyModel[] = [];
   public driver: BridgeDriver;
   private discoveryError: DriverFailure | undefined;
   private usageRefresh: Promise<AgyUsage | undefined> | undefined;
   private readonly authentication: AgyAuthentication;
   private startupAuthenticationStarted = false;
+  private legacyCleanupStarted = false;
   private authenticationReminder: { dismiss: () => void; timer: ReturnType<typeof setTimeout> } | undefined;
   private runtimeLifetime = new AbortController();
   private readonly lifetime = new AbortController();
@@ -191,12 +188,7 @@ export class Bridge {
 
   constructor(pi: ExtensionAPI, driver?: BridgeDriver) {
     this.pi = pi;
-    const credential = driver ? undefined : readStoredCredential("agy", path.join(getAgentDir(), "auth.json"));
-    const initialDriver = credential?.type === "oauth" && credential.driver === "cli"
-      ? "cli"
-      : "acp";
-    this.driver = driver ?? createBridgeDriver(initialDriver);
-    this.driver.onInstallationProgress = (progress) => this.installationProgress.update(progress);
+    this.driver = driver ?? createBridgeDriver("cli");
     this.authentication = new AgyAuthentication(this.driver.authentication, async () => {
       this.runtimeLifetime.abort(new Error(`${this.driver.label} login changed the bridge session`));
       this.usageRefresh = undefined;
@@ -235,49 +227,6 @@ export class Bridge {
 
     this.usageRefresh = task;
     return task;
-  }
-
-  public async switchDriver(driverId: DriverId, modelRegistry?: ExtensionContext["modelRegistry"]): Promise<{ signal: AbortSignal; warning?: string } | undefined> {
-    this.lifetime.signal.throwIfAborted();
-    if (this.driver.id === driverId) return;
-
-    const driver = createBridgeDriver(driverId);
-    driver.onInstallationProgress = (progress) => this.installationProgress.update(progress);
-    if (driver.id === "cli" && !driver.detectExecutable()) throw new Error(`${driver.label} executable not found`);
-    const lifetime = this.runtimeLifetime.signal;
-    if (driver instanceof CliDriver) {
-      lifetime.throwIfAborted();
-      await driver.installPlugin(DEFAULT_AGY_PLUGIN_DIR);
-      this.lifetime.signal.throwIfAborted();
-      lifetime.throwIfAborted();
-    }
-
-    const models = await driver.discoverModels(lifetime) ?? driver.initialModels;
-    lifetime.throwIfAborted();
-
-    this.clearAuthenticationReminder();
-    this.runtimeLifetime.abort(new Error("Antigravity bridge driver changed"));
-    await this.liveSessions.disposeAll();
-    this.lifetime.signal.throwIfAborted();
-    if (this.runtimeLifetime.signal !== lifetime) throw new Error("Antigravity driver switch was superseded");
-
-    this.driver = driver;
-    this.authentication.setBackend(driver.authentication, driver.id);
-    this.runtimeLifetime = new AbortController();
-    const signal = this.runtimeLifetime.signal;
-
-    this.usageRefresh = undefined;
-    this.discoveryError = undefined;
-
-    this.registerProvider(models);
-    debugLog("provider", `Switched bridge driver to: ${driver.label} (${driverId})`);
-
-    try {
-      await modelRegistry?.refresh({ providers: ["agy"], allowNetwork: false });
-    } catch (error) {
-      return { signal, warning: `Switched to ${driver.label}, but Pi model registry refresh failed: ${error instanceof Error ? error.message : String(error)}` };
-    }
-    return { signal };
   }
 
   public warnTool(message: string): void {
@@ -375,73 +324,8 @@ export class Bridge {
 
   public start(): void {
     this.pi.registerCommand("agy-bridge:doctor", {
-      description: "Check the selected Antigravity driver, models, tools, authentication, and quota",
+      description: "Check Antigravity CLI runtime, plugin, models, tools, authentication, and quota",
       handler: async (_args, ctx) => this.showDoctor(ctx),
-    });
-
-    this.pi.registerCommand("agy-bridge:driver", {
-      description: "Select or switch the Antigravity driver (/agy-bridge:driver [cli|acp])",
-      handler: async (args, ctx) => {
-        let target = args?.trim().toLowerCase();
-        if (!target && ctx?.hasUI) {
-          const drivers = ["acp", "cli"] as const;
-          const labels = drivers.map((id) => `${id.toUpperCase()}${id === this.driver.id ? " (current)" : ""}`);
-          const selected = await ctx.ui.select("Select Antigravity driver", labels);
-          if (selected === undefined) return;
-          const driver = drivers[labels.indexOf(selected)];
-          if (!driver) return;
-          target = driver;
-        }
-
-        if (!target) {
-          const acpPath = createBridgeDriver("acp").detectExecutable();
-          const cliPath = createBridgeDriver("cli").detectExecutable();
-          let acpStatus = acpPath ? `✓ Found (${acpPath})` : "Not installed — downloads automatically on first ACP use";
-          if (!acpPath) {
-            if (process.env.AGY_ACP_DIR?.trim()) acpStatus = "✗ Invalid AGY_ACP_DIR — check its absolute path, required files, and permissions, or unset it";
-            else {
-              try { resolveRelease(); }
-              catch (error) { acpStatus = error instanceof Error ? error.message : String(error); }
-            }
-          }
-          const status = [
-            `Current driver: **${this.driver.label}** (${this.driver.id})`,
-            "Default: ACP. Driver changes are explicit; automatic fallback is disabled.",
-            "",
-            "Available drivers:",
-            `- **acp**: ${acpStatus}`,
-            `- **cli**: ${cliPath ? `✓ Found (${cliPath})` : "✗ Not found"}`,
-            "",
-            "Usage: `/agy-bridge:driver cli` or `/agy-bridge:driver acp`",
-          ].join("\n");
-
-          this.notifyUser(ctx, status);
-          return;
-        }
-
-        if (target !== "cli" && target !== "acp") {
-          this.notifyUser(ctx, `Unknown driver "${target}". Available: cli, acp.`, "warning");
-          return;
-        }
-
-        if (target === this.driver.id) {
-          this.notifyUser(ctx, `Already using driver: **${this.driver.label}** (${target}).`);
-          return;
-        }
-
-        const label = createBridgeDriver(target).label;
-        const finishProgress = this.showProgress(ctx, `Switching to ${label}…`);
-        let result: Awaited<ReturnType<Bridge["switchDriver"]>>;
-        try {
-          result = await this.switchDriver(target, ctx?.modelRegistry);
-        } catch (error) {
-          this.notifyUser(ctx, `Failed to switch driver: ${error instanceof Error ? error.message : String(error)}`, "error");
-          return;
-        } finally {
-          finishProgress();
-        }
-        await this.showDoctor(ctx, result?.warning, result?.signal);
-      },
     });
 
     this.pi.on("session_start", (event, ctx) => {
@@ -451,6 +335,11 @@ export class Bridge {
       const lifetime = this.runtimeLifetime.signal;
       const autoConfigure = event.reason === "startup" && !this.startupAuthenticationStarted;
       if (autoConfigure) this.startupAuthenticationStarted = true;
+
+      if (!this.legacyCleanupStarted) {
+        this.legacyCleanupStarted = true;
+        void cleanupLegacyManagedAcpCache(getAgentDir(), this.lifetime.signal);
+      }
 
       void (async () => {
         if (autoConfigure) {
@@ -497,8 +386,6 @@ export class Bridge {
     this.pi.on("session_shutdown", async () => {
       this.clearAuthenticationReminder();
       this.progressStatus.clear();
-      this.installationProgress.clear();
-      this.driver.onInstallationProgress = undefined;
       this.ui = undefined;
       this.lifetime.abort(new Error("Antigravity bridge session ended"));
       this.authentication.close();

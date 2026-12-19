@@ -63,7 +63,7 @@ interface RoutingCase {
   expected?: SessionMode;
 }
 
-for (const id of ["cli", "acp"] as const) {
+for (const id of ["cli"] as const) {
   for (const row of [
     { name: "bound conversation", binding: "bound", context: current, expected: SessionMode.Conversation },
     { name: "bound no-cache conversation", binding: "bound", retention: "none", context: current, expected: SessionMode.Conversation },

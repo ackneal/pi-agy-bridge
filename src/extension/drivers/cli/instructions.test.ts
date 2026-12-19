@@ -38,11 +38,12 @@ for (const row of cases) {
 
 test("CLI integration instructions restrict native read_file to referenced artifacts", () => {
   assert.ok(integrationInstructions.includes("Use native `read_file` directly"));
-  assert.ok(integrationInstructions.includes("Use native `read_file` only for artifacts under the current conversation's `.system_generated/steps/` and allowed MCP schema files under `mcp/pi-agy-bridge_pi/`, not ordinary workspace files."));
+  assert.ok(integrationInstructions.includes("Use native `read_file` only for artifacts under the current conversation's `.system_generated/steps/`, not ordinary workspace files."));
   assert.ok(integrationInstructions.includes("Set `Path` to the referenced local path. Convert `file://` URIs to local paths if needed."));
   assert.ok(integrationInstructions.includes("Use the advertised MCP tools for ordinary file operations; the MCP `read` tool can read both text and images."));
   assert.ok(!integrationInstructions.includes("view_file"));
   assert.ok(!integrationInstructions.includes("AbsolutePath"));
+  assert.ok(!integrationInstructions.includes("mcp/pi-agy-bridge_pi"));
   assert.ok(integrationInstructions.includes("All workspace tools, capabilities, and subagents are provided exclusively through server \"pi-agy-bridge_pi\""));
   assert.ok(integrationInstructions.includes("Do not call any other native or undeclared tools directly"));
 });
@@ -61,19 +62,7 @@ test("AgyAcp integration instructions contain expected sections", () => {
   }
 });
 
-test("CLI composeSystemPrompt appends serialized tool snippets under available tools", () => {
-  const tools = [
-    { name: "read", description: "Read file contents", parameters: {} as any },
-    { name: "bash", description: "Execute a command", parameters: {} as any },
-  ];
-  const prompt = composeSystemPrompt([], tools);
-
-  assert.ok(prompt.includes("Available MCP tools:\n- read: Read file contents\n- bash: Execute a command"));
-  const toolsSection = prompt.split("## Use the available tools\n")[1]?.split("\n\n## ")[0];
-  assert.ok(toolsSection?.endsWith("Available MCP tools:\n- read: Read file contents\n- bash: Execute a command"));
-});
-
-test("composeBaseSystemPrompt excludes tool snippets so fingerprint remains stable across tool changes", () => {
+test("composeBaseSystemPrompt and composeSystemPrompt keep fingerprint stable across tool changes", () => {
   const tools1 = [
     { name: "read", description: "Read file contents v1", parameters: {} as any },
   ];
@@ -82,7 +71,7 @@ test("composeBaseSystemPrompt excludes tool snippets so fingerprint remains stab
   ];
   const prompt1 = composeSystemPrompt([], tools1);
   const prompt2 = composeSystemPrompt([], tools2);
-  assert.notEqual(prompt1, prompt2);
+  assert.equal(prompt1, prompt2);
 
   const base1 = composeBaseSystemPrompt([]);
   const base2 = composeBaseSystemPrompt([]);

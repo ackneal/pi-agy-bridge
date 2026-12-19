@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import test, { describe, it } from "node:test";
 import type { AssistantMessage, Context, Message, Tool } from "@earendil-works/pi-ai";
 import { prepareBridgeMessages, serializeConversation, serializeToolSnippets } from "./context-prompt.ts";
-import { serializeContent } from "../drivers/acp/runtime.ts";
-import { serializePrompt } from "../drivers/cli/runtime.ts";
+import { serializeContent, serializePrompt } from "../drivers/cli/runtime.ts";
 
 describe("conversation history reconstruction", () => {
   const assistantMetadata: Pick<AssistantMessage, "api" | "provider" | "model" | "usage"> = {
@@ -100,14 +99,16 @@ describe("conversation history reconstruction", () => {
 
     for (const old of [false, true]) {
       for (const { path, removed } of [
+        { path: "/any/root/.gemini/pi-agy-bridge/brain/session/.system_generated/file", removed: true },
+        { path: ".gemini/pi-agy-bridge/brain/session/.system_generated/chunk", removed: true },
         { path: "/any/root/.gemini/antigravity-cli/brain/session/.system_generated/file", removed: true },
         { path: ".gemini/antigravity-cli/brain/session/.system_generated/chunk", removed: true },
-        { path: "C:\\other\\.gemini\\antigravity-cli\\brain\\session\\.system_generated\\file", removed: true },
-        { path: "/root/.gemini/antigravity-cli/brain/session/other/../.system_generated/file", removed: true },
-        { path: "/root/.gemini/antigravity-cli/brain/session/.system_generated-other/file", removed: false },
-        { path: "/root/.gemini/antigravity-cli/brain/session/notes/file", removed: false },
-        { path: "/root/.gemini/antigravity-cli/brain/session/.system_generated/../../safe", removed: false },
-        { path: "/root/.gemini/antigravity-cli/brain/session/.system_generated/file\0", removed: false },
+        { path: "C:\\other\\.gemini\\pi-agy-bridge\\brain\\session\\.system_generated\\file", removed: true },
+        { path: "/root/.gemini/pi-agy-bridge/brain/session/other/../.system_generated/file", removed: true },
+        { path: "/root/.gemini/pi-agy-bridge/brain/session/.system_generated-other/file", removed: false },
+        { path: "/root/.gemini/pi-agy-bridge/brain/session/notes/file", removed: false },
+        { path: "/root/.gemini/pi-agy-bridge/brain/session/.system_generated/../../safe", removed: false },
+        { path: "/root/.gemini/pi-agy-bridge/brain/session/.system_generated/file\0", removed: false },
       ]) {
         it(`filters paired chunk reads in mixed assistants (${old ? "old" : "current"}, ${JSON.stringify(path)})`, () => {
           const hidden = call("hidden", path);

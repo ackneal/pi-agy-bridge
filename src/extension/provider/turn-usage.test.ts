@@ -93,11 +93,7 @@ const cases: {
     expectedUsage: contextUsage, expectedAccounting: [fullUsage] },
   { name: "CLI tool handoff ignores late zero accounting", driver: "cli", accounting: zeroUsage, handoff: true,
     expectedUsage: contextUsage, expectedAccounting: [] },
-  { name: "ACP open assistant keeps context and separate accounting", driver: "acp", accounting: fullUsage,
-    expectedUsage: contextUsage, expectedAccounting: [fullUsage] },
-  { name: "ACP tool handoff keeps late accounting separate", driver: "acp", accounting: fullUsage, handoff: true,
-    expectedUsage: contextUsage, expectedAccounting: [fullUsage] },
-  ...(["cli", "acp"] as const).flatMap((driver) => [
+  ...(["cli"] as const).flatMap((driver) => [
     { name: `${driver} selected rates replace stale costs with cache and reasoning priced once`, driver,
       model: selectedModel, accounting: costUsage, expectedUsage: contextUsage, expectedAccounting: [pricedUsage] },
     { name: `${driver} context-only event retains zero costs with nonzero selected rates`, driver,

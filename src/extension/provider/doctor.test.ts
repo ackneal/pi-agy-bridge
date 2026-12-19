@@ -29,7 +29,6 @@ import { AgyAuthentication, createAgyBridgeCredential } from "./auth.ts";
 import { registerAuthHomeFixture, useAuthHomeFixture } from "./auth-home-fixture.ts";
 
 const { DEFAULT_AGY_PLUGIN_DIR } = await import("../discovery/plugin-install.ts");
-const { Driver: AcpDriver } = await import("../drivers/acp/driver.ts");
 const { Driver: CliDriver } = await import("../drivers/cli/driver.ts");
 const { fetchAgyUsage } = await import("../runtime/usage.ts");
 const { collectDoctorReport } = await import("./doctor.ts");
@@ -147,40 +146,6 @@ test("doctor reads isolated fixtures without installing or discovering", async (
       /! usage \(2026-01-04T00:00:00Z\): usage failed/,
     ]) assert.match(report, pattern);
     assert.ok((await fs.readFile(calls, "utf8")).trim().split("\n").every(call => call === "--version"));
-    for (const row of [
-      { name: "Build label", output: "Python 3.13.2\nBuild label: 1.4.1\n", runtime: "  ✓ Antigravity ACP 1.4.1" },
-      { name: "missing version", output: "Python 3.13.2\n", runtime: "  ✓ Antigravity ACP" },
-      { name: "empty version", output: "Build label:\n", runtime: "  ✓ Antigravity ACP" },
-    ]) {
-      const expectedArgs = process.platform === "linux" ? "--uid= --version" : "--version";
-      await fs.writeFile(executable, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${calls}'\n[ "$*" = '${expectedArgs}' ] || exit 99\nprintf '%s' '${row.output}'\n`);
-      await fs.writeFile(calls, "");
-
-      const acpReport = await collectDoctorReport({
-        driver: "acp",
-        executable,
-        models: [1, 2],
-        authStatus: "unauthenticated",
-        discoveryError: { time: "2026-01-02T00:00:00Z", message: "discovery failed" },
-        authError: { time: "2026-01-03T00:00:00Z", message: "login failed" },
-        usage: {
-          updatedAt: "2026-10-17T04:19:59Z",
-          groups: [{ name: "Gemini 4 Argon", buckets: [{ id: "argon", name: "Weekly", window: "weekly", remainingFraction: 0.4 }] }],
-        },
-      });
-
-      assert.match(acpReport, /^agy-bridge doctor\n\nRuntime\n/, row.name);
-      assert.ok(acpReport.split("\n").includes(row.runtime), row.name);
-      assert.match(acpReport, /  ✓ Node /, row.name);
-      assert.match(acpReport, /  ✓ Pi MCP bridge entrypoint found\n/, row.name);
-      assert.match(acpReport, /  ✓ Models: 2 configured\n  x Auth: unauthenticated/, row.name);
-      assert.match(acpReport, /\n\nQuota remaining\n  Gemini 4 Argon  weekly 40%\n\nErrors\n  ! discovery \(2026-01-02T00:00:00Z\): discovery failed\n  ! authentication \(2026-01-03T00:00:00Z\): login failed$/, row.name);
-      assert.doesNotMatch(acpReport, /Antigravity CLI|Plugin|Python/, row.name);
-      assert.equal(await fs.readFile(calls, "utf8"), `${expectedArgs}\n`, row.name);
-      assert.equal(await fs.readFile(path.join(source, "plugin.json"), "utf8"), "{}");
-      assert.equal(await fs.readFile(path.join(target, "plugin.json"), "utf8"), "{}");
-    }
-
   } finally {
     if (previous === undefined) delete process.env.HOME;
     else process.env.HOME = previous;
@@ -188,14 +153,14 @@ test("doctor reads isolated fixtures without installing or discovering", async (
   }
 });
 
-for (const driverId of ["cli", "acp"] as const) {
+for (const savedDriver of ["cli", "acp"] as const) {
   for (const outcome of ["authenticated", "unauthenticated", "unknown"] as const) {
-    test(`${driverId} doctor synchronizes ${outcome} without a second notification`, async (t) => {
+    test(`cli doctor synchronizes ${outcome} (saved=${savedDriver}) without a second notification`, async (t) => {
       const directory = await registerAuthHomeFixture(t);
       const authPath = path.join(directory, "auth.json");
-      const original = { ...createAgyBridgeCredential(), driver: driverId };
+      const original = { ...createAgyBridgeCredential("cli"), driver: savedDriver };
       await writeFile(authPath, JSON.stringify({ agy: original }));
-      const driver = driverId === "cli" ? new CliDriver() : new AcpDriver();
+      const driver = new CliDriver();
       t.mock.method(driver, "detectExecutable", () => undefined);
       const login = t.mock.method(driver.authentication, "login", async () => { throw new Error("must not log in"); });
       t.mock.method(driver.authentication, "probe", async () => {
@@ -203,7 +168,6 @@ for (const driverId of ["cli", "acp"] as const) {
         return outcome === "authenticated";
       });
       t.mock.method(driver, "usage", async () => {
-        if (driverId === "acp") return undefined;
         if (outcome === "unauthenticated") throw new AuthenticationRequiredError();
         if (outcome === "unknown") throw new Error("fixture transport error");
         return { updatedAt: "2026-01-01T00:00:00Z", groups: [] };
@@ -227,7 +191,7 @@ for (const driverId of ["cli", "acp"] as const) {
       await doctor("", context);
       await doctor("", context);
 
-      assert.equal(piLogin.mock.callCount(), 0);
+      assert.equal(piLogin.mock.callCount(), outcome === "authenticated" && savedDriver === "acp" ? 1 : 0);
       assert.equal(piLogout.mock.callCount(), outcome === "unauthenticated" ? 1 : 0);
       assert.equal(login.mock.callCount(), 0);
       assert.equal(notify.mock.callCount(), 2);
@@ -242,7 +206,7 @@ for (const driverId of ["cli", "acp"] as const) {
       else {
         assert.equal(record?.type, "oauth");
         if (record?.type === "oauth") {
-          assert.equal(record.driver, driverId);
+          assert.equal(record.driver, "cli");
           assert.equal(record.loginEpoch, undefined);
         }
       }
@@ -252,12 +216,11 @@ for (const driverId of ["cli", "acp"] as const) {
 
 test("doctor command progress and reporting", async (t) => {
   for (const row of [
-    { name: "successful diagnostics clear progress and report", hasUI: true, failure: false, shutdown: false, switch: false },
-    { name: "diagnostic detection failure", hasUI: true, failure: true, shutdown: false, switch: false },
-    { name: "shutdown while usage is pending", hasUI: true, failure: false, shutdown: true, switch: false },
-    { name: "headless diagnostics report without UI", hasUI: false, failure: false, shutdown: false, switch: false },
-    { name: "headless diagnostic failure reports to stderr", hasUI: false, failure: true, shutdown: false, switch: false },
-    { name: "post-switch diagnostics failure is not a switch failure", hasUI: true, failure: true, shutdown: false, switch: true },
+    { name: "successful diagnostics clear progress and report", hasUI: true, failure: false, shutdown: false },
+    { name: "diagnostic detection failure", hasUI: true, failure: true, shutdown: false },
+    { name: "shutdown while usage is pending", hasUI: true, failure: false, shutdown: true },
+    { name: "headless diagnostics report without UI", hasUI: false, failure: false, shutdown: false },
+    { name: "headless diagnostic failure reports to stderr", hasUI: false, failure: true, shutdown: false },
   ]) {
     await t.test(row.name, async (t) => {
       type Handler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
@@ -272,7 +235,7 @@ test("doctor command progress and reporting", async (t) => {
         registerProvider: () => {},
         on: (name: string, handler: () => Promise<void>) => { if (name === "session_shutdown") shutdown = handler; },
         sendMessage,
-      } as unknown as ExtensionAPI, row.switch ? new CliDriver() : new AcpDriver());
+      } as unknown as ExtensionAPI, new CliDriver());
       let release!: () => void;
       let entered!: () => void;
       const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -284,27 +247,24 @@ test("doctor command progress and reporting", async (t) => {
         await shutdown();
       });
       t.mock.method(AgyAuthentication.prototype, "detect", async () => undefined);
-      const usage = t.mock.method(row.switch ? AcpDriver.prototype : bridge.driver, "usage", async (signal: AbortSignal) => {
+      const usage = t.mock.method(bridge.driver, "usage", async (signal: AbortSignal) => {
         assert.equal(signal.aborted, false);
         entered();
         await gate;
         return undefined;
       });
-      const detect = t.mock.method(row.switch ? AcpDriver.prototype : bridge.driver, "detectExecutable", () => {
+      const detect = t.mock.method(bridge.driver, "detectExecutable", () => {
         if (row.failure) throw new Error("synthetic diagnostics failure");
         return undefined;
       });
-      if (row.switch) t.mock.method(AcpDriver.prototype, "discoverModels", async () => []);
       bridge.start();
       const ctx = { hasUI: row.hasUI, ui: { setStatus, notify } } as unknown as ExtensionCommandContext;
 
-      pending = commands.get(row.switch ? "agy-bridge:driver" : "agy-bridge:doctor")!(row.switch ? "acp" : "", ctx);
+      pending = commands.get("agy-bridge:doctor")!("", ctx);
       await reached;
 
-      const checking = ["agy-bridge", "Checking Antigravity ACP diagnostics…"];
-      assert.deepEqual(setStatus.mock.calls.map((call) => call.arguments), row.hasUI
-        ? row.switch ? [["agy-bridge", "Switching to Antigravity ACP…"], ["agy-bridge", undefined], checking] : [checking]
-        : []);
+      const checking = ["agy-bridge", "Checking Antigravity CLI diagnostics…"];
+      assert.deepEqual(setStatus.mock.calls.map((call) => call.arguments), row.hasUI ? [checking] : []);
       assert.equal(usage.mock.callCount(), 1);
       assert.equal(detect.mock.callCount(), 0);
       assert.equal(sendMessage.mock.callCount(), 0);
@@ -313,9 +273,8 @@ test("doctor command progress and reporting", async (t) => {
       await pending;
 
       assert.deepEqual(setStatus.mock.calls.at(-1)?.arguments, row.hasUI ? ["agy-bridge", undefined] : undefined);
-      assert.equal(setStatus.mock.callCount(), row.hasUI ? row.switch ? 4 : 2 : 0);
+      assert.equal(setStatus.mock.callCount(), row.hasUI ? 2 : 0);
       assert.equal(detect.mock.callCount(), row.shutdown ? 0 : 1);
-      if (row.switch) assert.equal(bridge.driver.id, "acp");
       assert.equal(sendMessage.mock.callCount(), 0);
       assert.equal(notify.mock.callCount(), !row.shutdown && row.hasUI ? 1 : 0);
       assert.equal(stderr.mock.callCount(), !row.shutdown && !row.hasUI ? 1 : 0);
@@ -330,18 +289,16 @@ test("doctor command progress and reporting", async (t) => {
   }
 });
 
-test("doctor quota visibility depends on usage data, not the driver", async () => {
-  for (const driver of ["acp", "cli"] as const) {
-    for (const row of [
-      { name: "absent usage", usage: undefined, visible: false },
-      { name: "empty usage", usage: { updatedAt: "2026-10-17T04:19:59Z", groups: [] }, visible: false },
-      { name: "quota data", usage: quota, visible: true },
-    ]) {
-      const report = await collectDoctorReport({ driver, usage: row.usage });
-      assert.equal(report.includes("Quota remaining"), row.visible, `${driver}: ${row.name}`);
-      if (row.visible) assert.match(report, /Fixture.*weekly 50%/);
-      assert.doesNotMatch(report, /Quota remaining \(unavailable\)/);
-    }
+test("doctor quota visibility depends on usage data", async () => {
+  for (const row of [
+    { name: "absent usage", usage: undefined, visible: false },
+    { name: "empty usage", usage: { updatedAt: "2026-10-17T04:19:59Z", groups: [] }, visible: false },
+    { name: "quota data", usage: quota, visible: true },
+  ]) {
+    const report = await collectDoctorReport({ driver: "cli", usage: row.usage });
+    assert.equal(report.includes("Quota remaining"), row.visible, row.name);
+    if (row.visible) assert.match(report, /Fixture.*weekly 50%/);
+    assert.doesNotMatch(report, /Quota remaining \(unavailable\)/);
   }
 });
 
@@ -405,11 +362,12 @@ for (const row of [
   { name: "unauthenticated probe", result: false, expected: /Auth: unauthenticated/ },
   { name: "failed probe", result: new Error("network timeout"), expected: /Auth: unknown/ },
 ] as const) {
-  test(`ACP doctor reports ${row.name} without logging in`, async (t) => {
+  test(`CLI doctor falls back to probe (${row.name}) when usage returns undefined`, async (t) => {
     let doctor!: () => Promise<void>;
     const stderr = t.mock.method(console, "error", () => {});
     const sendMessage = t.mock.fn();
-    const driver = new AcpDriver();
+    const driver = new CliDriver();
+    t.mock.method(driver, "usage", async () => undefined);
     const login = t.mock.method(driver.authentication, "login", async () => {
       throw new Error("login must not run");
     });

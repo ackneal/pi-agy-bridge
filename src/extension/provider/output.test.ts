@@ -3,7 +3,7 @@ import test from "node:test";
 import type { AssistantMessageEvent, ToolCall } from "@earendil-works/pi-ai";
 import type { SessionNotification } from "@agentclientprotocol/sdk";
 import type { RuntimeEvent } from "../drivers/types.ts";
-import { EventProcessor } from "../drivers/acp/events.ts";
+import { EventProcessor } from "../drivers/cli/events.ts";
 import { PiRuntimeOutput } from "./output.ts";
 
 const call: ToolCall = { type: "toolCall", id: "synthetic-call", name: "read", arguments: { path: "synthetic" } };

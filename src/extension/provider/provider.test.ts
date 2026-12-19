@@ -1,19 +1,18 @@
-import { fileURLToPath } from "node:url";
 import { registerAuthHomeFixture, useAuthHomeFixture } from "./auth-home-fixture.ts";
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
+import * as acp from "@agentclientprotocol/sdk";
 import { SessionManager, ModelRuntime, ModelRegistry, compact, generateSummaryWithUsage, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import type { Provider, Model } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import cp from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { BridgeIPC } from "../bridge/ipc.ts";
+import { Connection as CliConnection } from "../drivers/cli/connection.ts";
 import { Driver as CliDriver } from "../drivers/cli/driver.ts";
-import { createBridgeDriver } from "../drivers/driver.ts";
-import { Driver as AcpDriver } from "../drivers/acp/driver.ts";
 import { AgyAuthentication, createAgyBridgeCredential, getAgyBridgeAuthEnvironment } from "./auth.ts";
 import { SessionMode } from "../drivers/types.ts";
-import type { BridgeDriver, DriverId, DriverSession, RuntimeEvent } from "../drivers/types.ts";
+import type { BridgeDriver, DriverSession, RuntimeEvent } from "../drivers/types.ts";
 import { parseModelsOutput } from "../discovery/models.ts";
 import { Bridge, streamProvider } from "./provider.ts";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -118,87 +117,8 @@ describe("Bridge.start registration", () => {
 
     assert.equal(spawn.mock.callCount(), 0);
     assert.equal(execFile.mock.callCount(), 0);
+    assert.equal(commands.has("agy-bridge:driver"), false);
   });
-});
-
-describe("driver command", () => {
-  for (const row of [
-    { name: "explicit CLI", current: "acp", args: "cli", selected: undefined, target: "cli" },
-    { name: "explicit ACP", current: "cli", args: "acp", selected: undefined, target: "acp" },
-    { name: "UI CLI", current: "acp", args: "", selected: "CLI", target: "cli" },
-    { name: "UI ACP", current: "cli", args: "", selected: "ACP", target: "acp" },
-    { name: "UI cancellation", current: "acp", args: "", selected: undefined, target: undefined },
-    { name: "UI current CLI", current: "cli", args: "", selected: "CLI (current)", target: undefined },
-    { name: "explicit current CLI", current: "cli", args: "cli", selected: undefined, target: undefined },
-    { name: "unknown driver", current: "acp", args: "unknown", selected: undefined, target: undefined },
-  ] as const) {
-    test(row.name, async (t) => {
-      const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
-      let shutdown: (() => Promise<void>) | undefined;
-      const bridge = new Bridge({
-        on: (event: string, handler: () => Promise<void>) => { if (event === "session_shutdown") shutdown = handler; },
-        registerCommand: (name: string, command: Parameters<ExtensionAPI["registerCommand"]>[1]) => commands.set(name, command),
-        registerProvider: () => {},
-      } as unknown as ExtensionAPI, createBridgeDriver(row.current));
-      t.after(async () => { await shutdown?.(); });
-      // Keep command selection isolated from the follow-up diagnostics.
-      const switchDriver = t.mock.method(bridge, "switchDriver", async () => ({ signal: AbortSignal.abort() }));
-      const select = t.mock.fn(async () => row.selected);
-      const notify = t.mock.fn();
-      const setStatus = t.mock.fn();
-      const ctx = { hasUI: true, ui: { select, notify, setStatus } } as unknown as ExtensionCommandContext;
-      bridge.start();
-      const command = commands.get("agy-bridge:driver")!;
-
-      await command.handler(row.args, ctx);
-
-      assert.ok(command.description);
-      assert.match(command.description, /\[cli\|acp\]/);
-      if (!row.args) {
-        assert.deepEqual(select.mock.calls[0]?.arguments, ["Select Antigravity driver",
-          ["acp", "cli"].map((id) => `${id.toUpperCase()}${id === row.current ? " (current)" : ""}`)]);
-      } else assert.equal(select.mock.callCount(), 0);
-      assert.equal(switchDriver.mock.callCount(), row.target ? 1 : 0);
-      if (row.target) {
-        assert.deepEqual(switchDriver.mock.calls[0]?.arguments, [row.target, undefined]);
-        assert.deepEqual(setStatus.mock.calls.map((call) => call.arguments), [
-          ["agy-bridge", `Switching to ${createBridgeDriver(row.target).label}…`], ["agy-bridge", undefined],
-        ]);
-        assert.equal(notify.mock.callCount(), 0);
-      } else if (row.args === "unknown") {
-        assert.deepEqual(notify.mock.calls[0]?.arguments, ['Unknown driver "unknown". Available: cli, acp.', "warning"]);
-      } else if (row.current === "cli") {
-        assert.deepEqual(notify.mock.calls[0]?.arguments, ["Already using driver: **Antigravity CLI** (cli).", "info"]);
-      } else assert.equal(notify.mock.callCount(), 0);
-    });
-  }
-
-  for (const executable of [undefined, "/mock/agy"] as const) {
-    test(`non-UI status includes CLI ${executable ? "installed" : "missing"}`, async (t) => {
-      const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
-      let shutdown: (() => Promise<void>) | undefined;
-      t.mock.method(AcpDriver.prototype, "detectExecutable", () => "/mock/acp");
-      const detect = t.mock.method(CliDriver.prototype, "detectExecutable", () => executable);
-      const output = t.mock.method(console, "error", () => {});
-      const bridge = new Bridge({
-        on: (event: string, handler: () => Promise<void>) => { if (event === "session_shutdown") shutdown = handler; },
-        registerCommand: (name: string, command: Parameters<ExtensionAPI["registerCommand"]>[1]) => commands.set(name, command),
-        registerProvider: () => {},
-      } as unknown as ExtensionAPI);
-      t.after(async () => { await shutdown?.(); });
-      bridge.start();
-
-      await commands.get("agy-bridge:driver")!.handler("", { hasUI: false } as ExtensionCommandContext);
-
-      assert.equal(bridge.driver.id, "acp");
-      assert.equal(detect.mock.callCount(), 1);
-      const status = output.mock.calls[0]?.arguments[0];
-      assert.equal(typeof status, "string");
-      assert.ok(status.includes(`- **cli**: ${executable ? `✓ Found (${executable})` : "✗ Not found"}`));
-      assert.match(status, /Default: ACP\./);
-      assert.match(status, /`\/agy-bridge:driver cli` or `\/agy-bridge:driver acp`/);
-    });
-  }
 });
 
 describe("startup subscription", () => {
@@ -324,99 +244,101 @@ describe("startup subscription", () => {
 });
 
 describe("background checks", () => {
-  for (const id of ["cli", "acp"] as const) {
-    for (const authenticated of [false, true]) {
-      test(`${id} background checks report authenticated=${authenticated} and clean up before returning`, async (t) => {
-        const home = await registerAuthHomeFixture(t);
-        const previous = { home: process.env.GEMINI_HOME, dir: process.env.AGY_ACP_DIR };
-        process.env.GEMINI_HOME = home;
-        delete process.env.AGY_ACP_DIR;
-        t.after(() => {
-          if (previous.home === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = previous.home;
-          if (previous.dir === undefined) delete process.env.AGY_ACP_DIR; else process.env.AGY_ACP_DIR = previous.dir;
-        });
-        const authPath = path.join(home, "auth.json");
-        await writeFile(authPath, JSON.stringify(authenticated ? { agy: { ...createAgyBridgeCredential(), driver: id } } : {}));
-        let fixtureAuthenticated = authenticated;
-        const executable = path.join(home, "agy");
-        const fixturePath = fileURLToPath(new URL("../drivers/acp/discovery-fixture.ts", import.meta.url));
-        const writeCli = () => writeFile(executable, '#!/bin/sh\ncase "$1" in\n--version) echo 1.2.14;;\nmodels) printf "cached-model-high  Cached Model (High)\\n";;\nacp) exec "' + process.execPath + '" --experimental-strip-types "' + fixturePath + '" "' + (fixtureAuthenticated ? "catalog" : "browser") + '";;\n*) ' + (fixtureAuthenticated
-          ? 'printf "Claude  Five hour  50%%\\n"'
-          : 'printf "Authentication required. Please visit the URL to log in:\\n" >&2; while :; do sleep 1; done') + ';;\nesac\n', { mode: 0o700 });
-        await writeCli();
-        const driver = id === "cli" ? new CliDriver() : new AcpDriver(async () => ({
-          executable: process.execPath,
-          args: ["--experimental-strip-types", fileURLToPath(new URL("../drivers/acp/discovery-fixture.ts", import.meta.url)), fixtureAuthenticated ? "catalog" : "browser"],
-        }));
-        t.mock.method(driver, "detectExecutable", () => id === "cli" ? executable : undefined);
-        if (driver instanceof CliDriver) t.mock.method(driver, "installPlugin", async () => {});
-        const handlers = new Map<string, (...args: any[]) => any>();
-        const commands = new Map<string, (args: string, ctx: ExtensionCommandContext) => Promise<void>>();
-        const messages: string[] = [];
-        t.mock.method(console, "error", (message: string) => { messages.push(message); });
-        const sendMessage = t.mock.fn();
-        let provider!: Provider;
-        const bridge = new Bridge({
-          on: (name: string, handler: (...args: any[]) => any) => handlers.set(name, handler),
-          registerCommand: (name: string, command: { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> }) => commands.set(name, command.handler),
-          registerProvider: (registered: Provider) => { provider = registered; },
-          sendMessage,
-        } as unknown as ExtensionAPI, driver);
-        const listeners = process.listenerCount("exit");
-        bridge.start();
-        t.after(async () => { await handlers.get("session_shutdown")!(); });
-        const cached = parseModelsOutput("cached-model-high  Cached Model (High)");
-        let refreshed!: () => void;
-        const refresh = async () => {
-          await provider.refreshModels!({
-            stored: { models: cached }, allowNetwork: true, signal: new AbortController().signal,
-            publish: async (publication) => {
-              if (id === "acp" && !fixtureAuthenticated) assert.equal(publication.persist, undefined, "login must not replace the model cache");
-              publication.update?.();
-              return true;
-            },
-          });
-          refreshed?.();
-        };
-        const ctx = { hasUI: false, sessionManager: SessionManager.inMemory(), modelRegistry: { refresh } } as unknown as ExtensionCommandContext;
-
-        for (const reason of ["startup", "switch"]) {
-          const finished = new Promise<void>((resolve) => { refreshed = resolve; });
-          handlers.get("session_start")!({ reason }, ctx);
-          await finished;
-        }
-        const startupMessages = sendMessage.mock.callCount();
-        await commands.get("agy-bridge:doctor")!("", ctx);
-
-        assert.equal(messages.length, 1);
-        assert.equal(sendMessage.mock.callCount(), startupMessages, "doctor must not send conversation messages");
-        assert.match(messages.at(-1)!, authenticated ? /✓ Auth: authenticated/ : /x Auth: unauthenticated/);
-        assert.doesNotMatch(messages.at(-1)!, /\nErrors\n/);
-        assert.equal(process.listenerCount("exit"), listeners);
-        if (authenticated) {
-          const stored = JSON.parse(await readFile(authPath, "utf8"));
-          assert.equal(stored.agy.loginEpoch, undefined);
-        } else {
-          assert.equal(JSON.parse(await readFile(authPath, "utf8")).agy, undefined);
-          assert.match(messages.at(-1)!, /Run \/login/);
-          assert.deepEqual(provider.getModels(), cached);
-        }
-
-        fixtureAuthenticated = true;
-        await writeCli();
-        await provider.auth.oauth!.login({
-          signal: new AbortController().signal, notify: () => {},
-          prompt: async () => { throw new Error("Cached fixture login must not prompt"); },
-        });
-        await commands.get("agy-bridge:doctor")!("", ctx);
-
-        assert.equal(messages.length, 2);
-        assert.equal(sendMessage.mock.callCount(), startupMessages, "doctor must not send conversation messages after login");
-        assert.match(messages.at(-1)!, /✓ Auth: authenticated/);
-        assert.doesNotMatch(messages.at(-1)!, /\nErrors\n/);
-        assert.equal(process.listenerCount("exit"), listeners);
+  for (const authenticated of [false, true]) {
+    test(`cli background checks report authenticated=${authenticated} and clean up before returning`, async (t) => {
+      const home = await registerAuthHomeFixture(t);
+      const previous = process.env.GEMINI_HOME;
+      process.env.GEMINI_HOME = home;
+      t.after(() => {
+        if (previous === undefined) delete process.env.GEMINI_HOME;
+        else process.env.GEMINI_HOME = previous;
       });
-    }
+      const authPath = path.join(home, "auth.json");
+      await writeFile(authPath, JSON.stringify(authenticated ? { agy: createAgyBridgeCredential("cli") } : {}));
+      let fixtureAuthenticated = authenticated;
+      const executable = path.join(home, "agy");
+      const writeCli = () => writeFile(executable, '#!/bin/sh\ncase "$1" in\n--version) echo 1.5.32;;\nmodels) printf "cached-model-high  Cached Model (High)\\n";;\n*) ' + (fixtureAuthenticated
+        ? 'printf "Claude  Five hour  50%%\\n"'
+        : 'printf "Authentication required. Please visit the URL to log in:\\n" >&2; exit 1') + ';;\nesac\n', { mode: 0o700 });
+      await writeCli();
+      t.mock.method(CliConnection.prototype, "start", async () => ({ protocolVersion: acp.PROTOCOL_VERSION }));
+      t.mock.method(CliConnection.prototype, "request", async (method: string) => {
+        if (method === acp.methods.agent.session.new) {
+          if (!fixtureAuthenticated) throw acp.RequestError.authRequired();
+          return { sessionId: "bg-session" };
+        }
+        return {};
+      });
+      t.mock.method(CliConnection.prototype, "dispose", async () => {});
+
+      const driver = new CliDriver();
+      t.mock.method(driver, "detectExecutable", () => executable);
+      t.mock.method(driver, "installPlugin", async () => {});
+      const handlers = new Map<string, (...args: any[]) => any>();
+      const commands = new Map<string, (args: string, ctx: ExtensionCommandContext) => Promise<void>>();
+      const messages: string[] = [];
+      t.mock.method(console, "error", (message: string) => { messages.push(message); });
+      const sendMessage = t.mock.fn();
+      let provider!: Provider;
+      const bridge = new Bridge({
+        on: (name: string, handler: (...args: any[]) => any) => handlers.set(name, handler),
+        registerCommand: (name: string, command: { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> }) => commands.set(name, command.handler),
+        registerProvider: (registered: Provider) => { provider = registered; },
+        sendMessage,
+      } as unknown as ExtensionAPI, driver);
+      const listeners = process.listenerCount("exit");
+      bridge.start();
+      t.after(async () => { await handlers.get("session_shutdown")!(); });
+      const cached = parseModelsOutput("cached-model-high  Cached Model (High)");
+      let refreshed!: () => void;
+      const refresh = async () => {
+        await provider.refreshModels!({
+          stored: { models: cached }, allowNetwork: true, signal: new AbortController().signal,
+          publish: async (publication) => {
+            publication.update?.();
+            return true;
+          },
+        });
+        refreshed?.();
+      };
+      const ctx = { hasUI: false, sessionManager: SessionManager.inMemory(), modelRegistry: { refresh } } as unknown as ExtensionCommandContext;
+
+      for (const reason of ["startup", "switch"]) {
+        const finished = new Promise<void>((resolve) => { refreshed = resolve; });
+        handlers.get("session_start")!({ reason }, ctx);
+        await finished;
+      }
+      const startupMessages = sendMessage.mock.callCount();
+      await commands.get("agy-bridge:doctor")!("", ctx);
+
+      assert.equal(messages.length, 1);
+      assert.equal(sendMessage.mock.callCount(), startupMessages, "doctor must not send conversation messages");
+      assert.match(messages.at(-1)!, authenticated ? /✓ Auth: authenticated/ : /x Auth: unauthenticated/);
+      assert.doesNotMatch(messages.at(-1)!, /\nErrors\n/);
+      assert.equal(process.listenerCount("exit"), listeners);
+      if (authenticated) {
+        const stored = JSON.parse(await readFile(authPath, "utf8"));
+        assert.equal(stored.agy.loginEpoch, undefined);
+      } else {
+        assert.equal(JSON.parse(await readFile(authPath, "utf8")).agy, undefined);
+        assert.match(messages.at(-1)!, /Run \/login/);
+        assert.deepEqual(provider.getModels(), cached);
+      }
+
+      fixtureAuthenticated = true;
+      await writeCli();
+      await provider.auth.oauth!.login({
+        signal: new AbortController().signal, notify: () => {},
+        prompt: async () => { throw new Error("Cached fixture login must not prompt"); },
+      });
+      await commands.get("agy-bridge:doctor")!("", ctx);
+
+      assert.equal(messages.length, 2);
+      assert.equal(sendMessage.mock.callCount(), startupMessages, "doctor must not send conversation messages after login");
+      assert.match(messages.at(-1)!, /✓ Auth: authenticated/);
+      assert.doesNotMatch(messages.at(-1)!, /\nErrors\n/);
+      assert.equal(process.listenerCount("exit"), listeners);
+    });
   }
 });
 
@@ -427,9 +349,9 @@ describe("standalone compaction", () => {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   } as Model<any>;
 
-  for (const id of ["cli", "acp"] as DriverId[]) {
-    for (const outcome of ["success", "error", "blocked-tool", "abort", "delayed-abort", "preparation-error"] as const) {
-      test(`${id} standalone native summary: ${outcome}`, async (t) => {
+  for (const outcome of ["success", "error", "blocked-tool", "abort", "delayed-abort", "preparation-error"] as const) {
+    test(`cli standalone native summary: ${outcome}`, async (t) => {
+      const id = "cli" as const;
         const controller = new AbortController();
         let disposed = 0;
         let prepared = 0;
@@ -532,7 +454,6 @@ describe("standalone compaction", () => {
         }
       });
     }
-  }
 
   test("ModelRuntime pre-resolved compaction auth succeeds for enabled credentials", async (t) => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "agy-compaction-auth-"));
@@ -544,16 +465,16 @@ describe("standalone compaction", () => {
     const runtime = await ModelRuntime.create({ modelsPath: null, authPath, refreshOnCreate: false });
     let handler: ((event: RuntimeEvent) => void) | undefined;
     const driver: BridgeDriver = {
-      id: "acp", label: "acp", sessionVersion: "test:v1",
+      id: "cli", label: "cli", sessionVersion: "test:v1",
       initialModels: [compactionSummaryModel],
-      authentication: { label: "acp", probe: async () => true, login: async () => {} },
+      authentication: { label: "cli", probe: async () => true, login: async () => {} },
       validateSelection() {}, detectExecutable: () => "/bin/sh",
       discoverModels: async () => [compactionSummaryModel],
       usage: async () => undefined,
       async prepareSession(input) {
         const ipc = new BridgeIPC([], input.session.id, input.session.resources);
         const proc: DriverSession = {
-          driver: "acp", isRunning: true,
+          driver: "cli", isRunning: true,
           onRuntimeEvent(callback) { handler = callback; return () => { handler = undefined; }; },
           serializeContextUpdate: () => "",
           abort: async () => {},
@@ -590,7 +511,7 @@ describe("standalone compaction", () => {
     assert.match(result.summary, /Compacted through ModelRuntime/);
   });
 
-  for (const action of ["shutdown", "switch", "login"] as const) {
+  for (const action of ["shutdown", "login"] as const) {
     test(`standalone compaction is cancelled on bridge ${action}`, async (t) => {
       const directory = await registerAuthHomeFixture(t);
       const runtime = await ModelRuntime.create({ modelsPath: null, authPath: path.join(directory, "auth.json"), refreshOnCreate: false });
@@ -602,15 +523,15 @@ describe("standalone compaction", () => {
       let aborts = 0;
       let ipc: BridgeIPC | undefined;
       const driver: BridgeDriver = {
-        id: "acp", label: "acp", sessionVersion: "test:v1", initialModels: [compactionSummaryModel],
-        authentication: { label: "acp", probe: async () => true, login: async () => {} },
+        id: "cli", label: "cli", sessionVersion: "test:v1", initialModels: [compactionSummaryModel],
+        authentication: { label: "cli", probe: async () => true, login: async () => {} },
         validateSelection() {}, detectExecutable: () => undefined,
         discoverModels: async () => [compactionSummaryModel], usage: async () => undefined,
         async prepareSession(input) {
           assert.deepEqual(input.tools, []);
           ipc = new BridgeIPC([], input.session.id, input.session.resources);
           const proc: DriverSession = {
-            driver: "acp", get isRunning() { return running; },
+            driver: "cli", get isRunning() { return running; },
             onRuntimeEvent(callback) { handler = callback; return () => { handler = undefined; }; },
             serializeContextUpdate: () => "",
             abort: async () => { aborts++; running = false; },
@@ -647,12 +568,7 @@ describe("standalone compaction", () => {
       const close = t.mock.method(ipc!, "close");
 
       if (action === "shutdown") await shutdown();
-      else if (action === "switch") {
-        t.mock.method(CliDriver.prototype, "installPlugin", async () => {});
-        t.mock.method(CliDriver.prototype, "detectExecutable", () => "/mock/cli");
-        t.mock.method(CliDriver.prototype, "discoverModels", async () => [compactionSummaryModel]);
-        await bridge.switchDriver("cli");
-      } else {
+      else {
         await runtime.login("agy", "oauth", {
           signal: new AbortController().signal,
           notify: () => {}, prompt: async () => { throw new Error("Unexpected login prompt"); },

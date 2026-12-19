@@ -23,7 +23,7 @@ for (const row of [
   { name: "repeated CLI warnings", handoff: false, throws: false, repeated: true },
 ]) {
   test(`Tool warning does not invalidate runtime: ${row.name}`, async (t) => {
-    const driver = row.repeated ? "cli" : "acp";
+    const driver = "cli" as const;
     const session = new LiveSession("warning-session");
     t.after(() => session.dispose());
     let dispatch!: (event: RuntimeEvent) => void;
@@ -56,8 +56,8 @@ for (const row of [
       "Antigravity CLI: Unverified tool activity — read_file (status: pending).",
       "Antigravity CLI: Unverified tool activity — write_file (status: failed).",
     ] : [reason
-      ? "Antigravity ACP: Tool activity tracking limit reached; additional tool calls cannot be verified."
-      : "Antigravity ACP: Unverified tool activity — view_file (status: failed)."];
+      ? "Antigravity CLI: Tool activity tracking limit reached; additional tool calls cannot be verified."
+      : "Antigravity CLI: Unverified tool activity — view_file (status: failed)."];
     if (row.repeated) {
       dispatch({ type: "tool-warning", name: "read_file", args, status: "failed" });
       assert.deepEqual(onWarning.mock.calls.map(({ arguments: [message] }) => message), [immediate[0]]);
@@ -106,7 +106,7 @@ describe("formatToolWarning", () => {
     { title: "control-only name", name: "\u001b[31m\u0000\u2028\u2029", args: {}, expected: "unknown tool" },
   ];
 
-  for (const driver of ["acp", "cli"] satisfies DriverId[]) {
+  for (const driver of ["cli"] satisfies DriverId[]) {
     test(`${driver}: tracking overflow has a distinct diagnostic`, () => {
       const result = formatToolWarning(driver, "unknown tool", undefined, "unknown", "notification-limit");
 

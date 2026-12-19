@@ -1,12 +1,14 @@
 import * as acp from "@agentclientprotocol/sdk";
 import type { ProviderAuthInteraction } from "@earendil-works/pi-ai";
 import { fetchAgyUsage } from "../../runtime/usage.ts";
+import { AGY_APP_DATA_DIR } from "../cwd.ts";
 import type { DriverAuthentication } from "../types.ts";
 import { Connection } from "./connection.ts";
 
 export interface AcpAuthConnectionOptions {
   executable: string;
   cwd: string;
+  appDataDir?: string;
   requestTimeoutMs?: number;
   allowInteractiveAuthentication?: boolean;
 }
@@ -32,9 +34,10 @@ export async function withAcpConnection<T>(
   operation: (connection: Connection, initialized: acp.InitializeResponse) => Promise<T>,
 ): Promise<T> {
   signal?.throwIfAborted();
+  const appDataDir = options.appDataDir ?? AGY_APP_DATA_DIR;
   const connection = new Connection({
     executable: options.executable,
-    args: ["acp", "--stdio", "--agent", "pi-standalone"],
+    args: ["acp", "--stdio", "--app-data-dir", appDataDir, "--agent", "pi-standalone"],
     cwd: options.cwd,
     requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
     ...(options.allowInteractiveAuthentication !== undefined ? { allowInteractiveAuthentication: options.allowInteractiveAuthentication } : {}),
@@ -85,6 +88,7 @@ export function createAuthenticationBackend(
   resolveCwd: () => string,
   ensurePluginInstalled: () => Promise<void>,
   fetchUsage: typeof fetchAgyUsage = fetchAgyUsage,
+  appDataDir: string = AGY_APP_DATA_DIR,
 ): DriverAuthentication {
   return {
     label: "Antigravity CLI",
@@ -100,11 +104,10 @@ export function createAuthenticationBackend(
 
       try {
         const cwd = resolveCwd();
-        await withAcpConnection({ executable, cwd }, signal, async (connection) => {
+        await withAcpConnection({ executable, cwd, appDataDir }, signal, async (connection) => {
           const session = await connection.request(acp.methods.agent.session.new, {
             cwd,
             mcpServers: [],
-            _meta: { antigravity: { enabledTools: [] } },
           });
 
           if (session?.sessionId) {
@@ -144,7 +147,7 @@ export function createAuthenticationBackend(
 
       const cwd = resolveCwd();
       await withAcpConnection(
-        { executable, cwd, requestTimeoutMs: 180_000, allowInteractiveAuthentication: true },
+        { executable, cwd, appDataDir, requestTimeoutMs: 180_000, allowInteractiveAuthentication: true },
         interaction.signal,
         async (connection, initialized) => {
           const methods = initialized.authMethods ?? [];
@@ -180,7 +183,6 @@ export function createAuthenticationBackend(
             const session = await connection.request(acp.methods.agent.session.new, {
               cwd,
               mcpServers: [],
-              _meta: { antigravity: { enabledTools: [] } },
             });
 
             if (session?.sessionId) {

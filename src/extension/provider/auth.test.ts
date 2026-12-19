@@ -11,9 +11,8 @@ import { defaultProviderAuthContext, type ApiKeyCredential, type Provider } from
 import { ModelRuntime, SessionManager, SettingsManager, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { BridgeIPC } from "../bridge/ipc.ts";
 import { parseModelsOutput } from "../discovery/models.ts";
-import { Driver as AcpDriver } from "../drivers/acp/driver.ts";
 import { Driver as CliDriver } from "../drivers/cli/driver.ts";
-import type { BridgeDriver, DriverAuthentication, DriverId } from "../drivers/types.ts";
+import type { BridgeDriver, DriverAuthentication } from "../drivers/types.ts";
 import { AuthenticationRequiredError } from "../shared/types.ts";
 import { registerAuthHomeFixture } from "./auth-home-fixture.ts";
 import { AgyAuthentication, createAgyBridgeCredential, getAgyBridgeAuthEnvironment, isAgyBridgeEnabled } from "./auth.ts";
@@ -192,37 +191,34 @@ for (const patch of [{ access: "secret" }, { refresh: "secret" }]) {
   });
 }
 
-for (const driver of ["cli", "acp"] as const) {
-  for (const recorded of [undefined, "cli", "acp"] as const) {
-    test(`${driver} credential resolution with ${recorded ?? "legacy"} marker`, async () => {
-      const auth = new AgyAuthentication({ label: "Fixture", probe: async () => true, login: async () => {} }, async () => {}, driver);
-      const credential = { ...createAgyBridgeCredential(), ...(recorded ? { driver: recorded } : {}) };
-      const allowed = recorded === undefined || recorded === driver;
-      assert.equal(isAgyBridgeEnabled(credential, driver), allowed);
-      if (allowed) assert.deepEqual(await auth.oauth.toAuth(credential), { apiKey: "agy-bridge:enabled" });
-      else await assert.rejects(auth.oauth.toAuth(credential), /Invalid/);
-      auth.close();
-    });
-  }
-
-  test(`${driver} manual login records only the selected driver`, async () => {
-    const backend = { label: "Fixture", probe: async () => true, login: async () => {} };
-    const auth = new AgyAuthentication(backend, async () => {}, driver);
-    const interaction = { signal: new AbortController().signal, notify: () => {}, prompt: async () => "" };
-    try {
-      const first = await auth.oauth.login(interaction);
-      assert.equal(first.driver, driver);
-      const next: DriverId = driver === "cli" ? "acp" : "cli";
-      auth.setBackend(backend, next);
-      const second = await auth.oauth.login(interaction);
-      assert.equal(second.driver, next);
-      assert.equal(first.driver, driver);
-      await assert.rejects(auth.oauth.toAuth(first), /Invalid/);
-    } finally {
-      auth.close();
-    }
+for (const recorded of [undefined, "cli", "acp", "unsupported"] as const) {
+  test(`cli credential resolution with ${recorded ?? "legacy"} marker`, async () => {
+    const auth = new AgyAuthentication({ label: "Fixture", probe: async () => true, login: async () => {} }, async () => {}, "cli");
+    const base = createAgyBridgeCredential();
+    const credential = recorded
+      ? { ...base, driver: recorded }
+      : { type: "oauth" as const, access: base.access, refresh: base.refresh, expires: base.expires };
+    const allowed = recorded === undefined || recorded === "cli" || recorded === "acp";
+    assert.equal(isAgyBridgeEnabled(credential, "cli"), allowed);
+    assert.equal(isAgyBridgeEnabled(credential), allowed);
+    if (allowed) assert.deepEqual(await auth.oauth.toAuth(credential), { apiKey: "agy-bridge:enabled" });
+    else await assert.rejects(auth.oauth.toAuth(credential), /Invalid/);
+    auth.close();
   });
 }
+
+test("manual login records the consolidated cli driver", async () => {
+  const backend = { label: "Fixture", probe: async () => true, login: async () => {} };
+  const auth = new AgyAuthentication(backend, async () => {}, "cli");
+  const interaction = { signal: new AbortController().signal, notify: () => {}, prompt: async () => "" };
+  try {
+    const created = await auth.oauth.login(interaction);
+    assert.equal(created.driver, "cli");
+    assert.deepEqual(await auth.oauth.toAuth(created), { apiKey: "agy-bridge:enabled" });
+  } finally {
+    auth.close();
+  }
+});
 
 // --- Backend Switching Tests ---
 
@@ -359,7 +355,7 @@ for (const replacement of ["cancel", "login", "backend", "close"] as const) {
 
 // --- Reminder Tests ---
 
-for (const action of ["expiry", "login success", "login failure", "driver switch", "session change", "shutdown", "overlapping doctor"] as const) {
+for (const action of ["expiry", "login success", "login failure", "session change", "shutdown", "overlapping doctor"] as const) {
   test(`temporary auth reminder: ${action}`, async (t) => {
     await registerAuthHomeFixture(t);
     t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -425,9 +421,6 @@ for (const action of ["expiry", "login success", "login failure", "driver switch
         assert.match(statuses.at(-1)!, /not signed in/);
         t.mock.timers.tick(1);
       } else await login;
-    } else if (action === "driver switch") {
-      t.mock.method(AcpDriver.prototype, "discoverModels", async () => []);
-      await bridge.switchDriver("acp");
     } else if (action === "session change") {
       handlers.get("session_start")!({ type: "session_start", reason: "switch" }, ctx);
     } else if (action === "shutdown") {
