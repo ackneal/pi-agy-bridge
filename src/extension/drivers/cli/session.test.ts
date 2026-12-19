@@ -101,6 +101,65 @@ describe("prepareRuntime reuse", () => {
 });
 
 describe("prepareRuntime lifecycle", () => {
+  for (const fails of [false, true]) {
+    test(`abort during pending configuration with ${fails ? "failed" : "successful"} disposal`, async (t) => {
+      const session = new LiveSession("cli-cancelled-configuration");
+      t.after(() => session.dispose());
+      const controller = new AbortController();
+      const stopped = new Error("ACP connection disposed");
+      const failure = new Error("process termination failed");
+      let rejectPending!: (reason: Error) => void;
+      const pending = new Promise<never>((_, reject) => { rejectPending = reject; });
+      let disposal: Promise<void> | undefined;
+
+      t.mock.method(Connection.prototype, "start", async () => ({ protocolVersion: 1 }));
+      t.mock.getter(Connection.prototype, "isRunning", () => !disposal);
+      t.mock.method(Connection.prototype, "request", async (method: string) => {
+        if (method === "session/new") {
+          return {
+            sessionId: "created",
+            configOptions: [{
+              id: "model", name: "Model", type: "select", currentValue: "test-model",
+              options: [{ name: "Test", value: "test-model" }],
+            }],
+          };
+        }
+        assert.equal(method, "session/set_config_option");
+        queueMicrotask(() => controller.abort());
+        return pending;
+      });
+      const notify = t.mock.method(Connection.prototype, "notify", () => pending);
+      t.mock.method(Connection.prototype, "dispose", () => {
+        rejectPending(stopped);
+        return disposal ??= fails ? Promise.reject(failure) : Promise.resolve();
+      });
+
+      await assert.rejects(prepareRuntime(
+        { id: "test-model" } as Model<any>, { messages: [] }, [], [],
+        { signal: controller.signal }, process.cwd(),
+        {
+          executable: process.execPath,
+          store: { get: async () => undefined, delete: async () => {} },
+          sync: { decide: () => ({ action: "rebuild" }) },
+          sessionVersion: "cli:v1",
+          installPlugin: async () => {},
+        },
+        session, { baseModel: "test-model" }, session.beginPreparation(), true,
+      ), (error) => {
+        if (fails) {
+          assert.ok(error instanceof PreparationCleanupError);
+          assert.equal(error.errors.at(-1), failure);
+        } else {
+          assert.equal(error, stopped);
+        }
+        return true;
+      });
+      assert.ok(controller.signal.aborted);
+      assert.equal(notify.mock.callCount(), 0);
+      assert.equal(session.activeProcess, null);
+    });
+  }
+
   for (const action of ["resume", "rebuild"] as const) {
     test(`preserves cancelled ${action} cleanup failure before attachment`, async (t) => {
       const session = new LiveSession("cli-cancelled-startup");
