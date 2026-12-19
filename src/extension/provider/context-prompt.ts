@@ -732,11 +732,6 @@ function shareBlockBudget(blocks: string[], budget: number, label: string): stri
 }
 
 function continuationHistory(parts: (string | ResolvedToolCall[])[], budget: number, remaining: number): string {
-  if (remaining > 0) {
-    const formatted = parts.map(formatConversationPart);
-    if (combinedTextBytes(formatted) <= remaining) return formatted.join(BLOCK_SEPARATOR);
-  }
-
   const anchors: string[] = [];
   for (let index = parts.length - 1; index >= 0; index--) {
     const part = parts[index]!;
@@ -746,12 +741,14 @@ function continuationHistory(parts: (string | ResolvedToolCall[])[], budget: num
     }
     if (Array.isArray(part) && !anchors.length) anchors.push(formatConversationPart(part));
   }
-  if (!anchors.length) return "";
+  const folded = foldConversationHistory(parts, remaining);
+  const padded = BLOCK_SEPARATOR + folded + BLOCK_SEPARATOR;
+  if (anchors.every((anchor) => padded.includes(BLOCK_SEPARATOR + anchor + BLOCK_SEPARATOR))) return folded;
 
   const omitted = parts.length - anchors.length;
   const marker = omitted ? formatOmittedMessagesMarker(omitted) : "";
   const prefixBytes = marker ? utf8Bytes(marker) + BLOCK_SEPARATOR_BYTES : 0;
-  const excerpts = shareBlockBudget(anchors, budget - prefixBytes, "History block");
+  const excerpts = shareBlockBudget(anchors, Math.max(remaining, Math.floor(budget * 0.2)) - prefixBytes, "History block");
   return excerpts.some(Boolean) ? [marker, ...excerpts].filter(Boolean).join(BLOCK_SEPARATOR) : "";
 }
 
@@ -810,8 +807,8 @@ export function prepareBridgeMessages(
     const replay = [REPLAY_HEADING, ...results].join(BLOCK_SEPARATOR);
     const replayBytes = utf8Bytes(replay);
     // A rebuilt session has no other task instructions when the turn ends in a tool result.
-    if (!current.length && replayBytes > budget * 0.8) {
-      history = continuationHistory(parts, Math.floor(budget * 0.2), budget - replayBytes - BLOCK_SEPARATOR_BYTES);
+    if (!current.length) {
+      history = continuationHistory(parts, budget, budget - replayBytes - BLOCK_SEPARATOR_BYTES);
     }
 
     const replayBudget = budget - (history ? utf8Bytes(history) + BLOCK_SEPARATOR_BYTES : 0);
