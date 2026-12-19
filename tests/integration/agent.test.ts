@@ -85,7 +85,7 @@ tools: []
           /`— UNKNOWN` means the result is unconfirmed\. It is not an automatic retry/,
           /Reconstructed history omits tool result bodies/,
           /Do not infer status or failure from omitted or truncated output\./,
-          /`\[Earlier conversation omitted: \.\.\.\]` and `\[Assistant tool calls\]: \(\.\.\. omitted \.\.\.\)` mark history folded for prompt size, not failed or missing work\./,
+          /`\[Earlier conversation omitted: \.\.\.\]`, `\[Assistant tool calls omitted: \.\.\.\]`, and `truncated` markers mean content was omitted to fit the prompt, not that work failed or was not done\./,
           /Before you claim success, verify past actions against tool records or confirmed-success entries\./,
           /Image placeholders record MIME types, not image content\. Do not infer image details from a placeholder/,
           /Current user messages contain active requests\. Native image blocks supply image input for those requests/,

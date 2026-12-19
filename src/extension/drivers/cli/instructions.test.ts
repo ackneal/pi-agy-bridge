@@ -41,7 +41,7 @@ test("CLI integration instructions restrict native read_file to referenced artif
   assert.ok(integrationInstructions.includes("Use native `read_file` only for artifacts under the current conversation's `.system_generated/steps/`, not ordinary workspace files."));
   assert.ok(integrationInstructions.includes("Set `Path` to the referenced local path. Convert `file://` URIs to local paths if needed."));
   assert.ok(integrationInstructions.includes("Use the advertised MCP tools for ordinary file operations; the MCP `read` tool can read both text and images."));
-  assert.ok(integrationInstructions.includes("`[Earlier conversation omitted: ...]` and `[Assistant tool calls]: (... omitted ...)` mark history folded for prompt size, not failed or missing work."));
+  assert.ok(integrationInstructions.includes("`[Earlier conversation omitted: ...]`, `[Assistant tool calls omitted: ...]`, and `truncated` markers mean content was omitted to fit the prompt, not that work failed or was not done."));
   assert.ok(!integrationInstructions.includes("view_file"));
   assert.ok(!integrationInstructions.includes("AbsolutePath"));
   assert.ok(!integrationInstructions.includes("mcp/pi-agy-bridge_pi"));

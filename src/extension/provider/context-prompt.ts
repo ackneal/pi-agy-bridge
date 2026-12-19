@@ -8,8 +8,6 @@ export const DEFAULT_PROMPT_TEXT_BYTE_BUDGET = 160_000;
 
 const BLOCK_SEPARATOR = "\n\n";
 const BLOCK_SEPARATOR_BYTES = Buffer.byteLength(BLOCK_SEPARATOR, "utf8");
-const TRUNCATION_MARKER = "\n\n[...truncated due to context size limit]";
-const TRUNCATION_MARKER_BYTES = Buffer.byteLength(TRUNCATION_MARKER, "utf8");
 
 function utf8Bytes(text: string): number {
   return Buffer.byteLength(text, "utf8");
@@ -56,13 +54,14 @@ function sliceUtf8(text: string, maxBytes: number): string {
   return text.slice(0, low);
 }
 
-function truncateTextWithMarker(text: string, maxBytes: number): string {
+function truncateTextWithMarker(text: string, maxBytes: number, label = "Conversation update"): string {
   if (maxBytes <= 0 || !text) return "";
-  if (utf8Bytes(text) <= maxBytes) return text;
-  if (maxBytes <= TRUNCATION_MARKER_BYTES) return "";
+  const originalBytes = utf8Bytes(text);
+  if (originalBytes <= maxBytes) return text;
 
-  const prefix = sliceUtf8(text, maxBytes - TRUNCATION_MARKER_BYTES);
-  return prefix ? `${prefix}${TRUNCATION_MARKER}` : "";
+  const marker = (omittedBytes: number) => `\n\n[${label} truncated: ${omittedBytes} UTF-8 bytes omitted due to prompt size limit]`;
+  const prefix = sliceUtf8(text, maxBytes - utf8Bytes(marker(originalBytes)));
+  return prefix ? `${prefix}${marker(originalBytes - utf8Bytes(prefix))}` : "";
 }
 
 function truncatePartsFromEnd(parts: readonly ContentPart[], maxBytes: number): ContentPart[] {
@@ -440,11 +439,11 @@ function formatConversationPart(part: string | ResolvedToolCall[]): string {
 }
 
 function formatCollapsedToolGroup(count: number): string {
-  return `[Assistant tool calls]: (${count} tool call(s) omitted due to context size limit)`;
+  return `[Assistant tool calls omitted: ${count} due to prompt size limit]`;
 }
 
 function formatOmittedMessagesMarker(count: number): string {
-  return `[Earlier conversation omitted: ${count} messages due to context size limit]`;
+  return `[Earlier conversation omitted: ${count} history blocks due to prompt size limit]`;
 }
 
 export function serializeConversation(messages: readonly Message[]): string {
@@ -481,25 +480,49 @@ function foldConversationHistory(messages: readonly Message[], historyBudget: nu
     return formatted.join(BLOCK_SEPARATOR);
   }
 
-  // Stage 2: Cap head [User] anchor to <= 20% of historyBudget and keep newest tail parts.
+  // Stage 2: Preserve a bounded opening and spend the remaining budget on the newest blocks.
   const headCap = Math.floor(historyBudget * 0.2);
-  let headPart = "";
-  let tailStartIndex = 0;
+  const headParts: string[] = [];
+  let headBytes = 0;
   let omittedHeadCount = 0;
 
   if (formatted[0]!.startsWith("[User]: ")) {
-    tailStartIndex = 1;
-    const candidate = utf8Bytes(formatted[0]!) <= headCap
-      ? formatted[0]!
-      : truncateTextWithMarker(formatted[0]!, headCap);
-    if (candidate) {
-      headPart = candidate;
-    } else {
-      omittedHeadCount = 1;
+    for (const part of formatted) {
+      const separator = headParts.length ? BLOCK_SEPARATOR_BYTES : 0;
+      const available = headCap - headBytes - separator;
+      if (utf8Bytes(part) > available) {
+        if (headParts.length === 0) {
+          const truncated = truncateTextWithMarker(part, available, "History block");
+          if (truncated) {
+            headParts.push(truncated);
+            headBytes = utf8Bytes(truncated);
+          } else {
+            omittedHeadCount = 1;
+          }
+        }
+        break;
+      }
+      headParts.push(part);
+      headBytes += separator + utf8Bytes(part);
     }
   }
 
-  const headBytes = headPart ? utf8Bytes(headPart) : 0;
+  if (headParts.length > 0 && headParts.length < formatted.length) {
+    const newest = formatted[formatted.length - 1]!;
+    const bytesThroughNewest = (openingCount: number) => {
+      const omitted = formatted.length - openingCount - 1;
+      return combinedTextBytes(omitted > 0 ? [formatOmittedMessagesMarker(omitted), newest] : [newest]);
+    };
+    if (bytesThroughNewest(0) <= historyBudget) {
+      while (headParts.length > 0 && headBytes + BLOCK_SEPARATOR_BYTES + bytesThroughNewest(headParts.length) > historyBudget) {
+        headBytes -= utf8Bytes(headParts.pop()!);
+        if (headParts.length > 0) headBytes -= BLOCK_SEPARATOR_BYTES;
+      }
+    }
+  }
+
+  const headPart = headParts.join(BLOCK_SEPARATOR);
+  const tailStartIndex = headParts.length + omittedHeadCount;
   const tailAvailableCount = formatted.length - tailStartIndex;
   const selectedTail: string[] = [];
   let tailBytes = 0;
@@ -544,7 +567,7 @@ function foldConversationHistory(messages: readonly Message[], historyBudget: nu
     const prefixBlocks = [headPart, fallbackMarker].filter(Boolean);
     const prefixBytes = combinedTextBytes(prefixBlocks);
     const separator = prefixBlocks.length > 0 ? BLOCK_SEPARATOR_BYTES : 0;
-    const truncatedNewest = truncateTextWithMarker(newest, historyBudget - prefixBytes - separator);
+    const truncatedNewest = truncateTextWithMarker(newest, historyBudget - prefixBytes - separator, "History block");
     if (truncatedNewest) {
       const withNewest = [...prefixBlocks, truncatedNewest];
       if (combinedTextBytes(withNewest) <= historyBudget) {
@@ -571,7 +594,7 @@ function foldConversationHistory(messages: readonly Message[], historyBudget: nu
     return allOmitted;
   }
 
-  return sliceUtf8(allOmitted, historyBudget);
+  return "";
 }
 
 export function serializeContextUpdate(messages: readonly Message[], purpose: "incremental_conversation" | "pending_tool_continuation"): string {
@@ -738,7 +761,7 @@ export function prepareBridgeMessages(
       if (replayBudget > 0) {
         replayContent = utf8Bytes(rawReplay) <= replayBudget
           ? rawReplay
-          : truncateTextWithMarker(rawReplay, replayBudget);
+          : truncateTextWithMarker(rawReplay, replayBudget, "Tool result replay");
         if (replayContent) {
           remainingBudget -= separator + utf8Bytes(replayContent);
           hasFollowingText = true;

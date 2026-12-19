@@ -870,7 +870,7 @@ describe("UTF-8 prompt byte budget and two-stage history folding", () => {
         ]);
         assert.equal(messages.length, 3);
         assert.equal(messages[1]?.content, expectedHistory);
-        assert.ok(!prompt.includes("omitted due to context size limit"));
+        assert.ok(!prompt.includes("prompt size limit"));
         assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
       },
     },
@@ -882,7 +882,7 @@ describe("UTF-8 prompt byte budget and two-stage history folding", () => {
         assert.ok(Buffer.byteLength(serializeConversation(toolHeavyHistory.slice(0, -1)), "utf8") > 200_000);
         assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
         assert.ok(prompt.includes("[User]: Initial goal: audit all modules."));
-        assert.ok(prompt.includes("[Assistant tool calls]: (15 tool call(s) omitted due to context size limit)"));
+        assert.ok(prompt.includes("[Assistant tool calls omitted: 15 due to prompt size limit]"));
         assert.ok(!prompt.includes("group_0_call_0"), "oldest tool group must be collapsed");
         assert.ok(prompt.includes("group_49_call_14"), "newest tool group must remain expanded");
         assert.ok(prompt.includes("[Assistant]: Completed all batches, ready for next step."));
@@ -891,17 +891,47 @@ describe("UTF-8 prompt byte budget and two-stage history folding", () => {
       },
     },
     {
-      name: ">200KB prose history folds middle turns in Stage 2 with omission count while keeping head anchor and newest tail",
+      name: ">200KB prose history keeps multiple complete opening exchanges within 20%, then the newest tail",
       context: { messages: proseHeavyHistory },
       reconstruct: true,
       verify(messages, prompt) {
         assert.ok(Buffer.byteLength(serializeConversation(proseHeavyHistory.slice(0, -1)), "utf8") > 200_000);
         assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
         assert.ok(prompt.includes("[User]: Original project specification: build reliable streaming."));
-        assert.match(prompt, /\[Earlier conversation omitted: \d+ messages due to context size limit\]/);
-        assert.ok(!prompt.includes("Turn 0 user prose"), "oldest middle turns must be omitted");
+        const history = messages[0]?.content;
+        assert.ok(typeof history === "string");
+        const omitted = history.match(/\[Earlier conversation omitted: (\d+) history blocks due to prompt size limit\]/);
+        assert.ok(omitted?.index !== undefined);
+        const opening = history.slice(0, omitted.index).trimEnd();
+        const historyBudget = DEFAULT_PROMPT_TEXT_BYTE_BUDGET - Buffer.byteLength("Final question on latest turn.") - 2;
+        assert.ok(Buffer.byteLength(opening) <= Math.floor(historyBudget * 0.2));
+        assert.ok(opening.includes("Turn 4 assistant prose"), "opening includes multiple complete exchanges");
+        assert.ok(!prompt.includes("Turn 10 user prose"), "middle turns must be omitted");
+        const originalBlocks = serializeConversation(proseHeavyHistory.slice(0, -1)).split("\n\n");
+        const savedBlocks = history.split("\n\n").filter((block) => block !== omitted[0]);
+        assert.equal(Number(omitted[1]), originalBlocks.length - savedBlocks.length);
+        assert.equal(new Set(savedBlocks).size, savedBlocks.length, "opening and tail must not overlap");
         assert.ok(prompt.includes("Turn 44 assistant prose"), "newest tail turns must remain");
         assert.ok(prompt.endsWith("Final question on latest turn."));
+      },
+    },
+    {
+      name: "optional opening blocks yield to a complete recent correction under a tight history budget",
+      context: { messages: [
+        { role: "user", content: "start", timestamp: 1 },
+        assistantText("B", 2),
+        assistantText("middle ".repeat(100), 3),
+        assistantText(`RECENT-CORRECTION ${"x".repeat(23)}`, 4),
+        { role: "user", content: "c".repeat(159_853), timestamp: 5 },
+      ] },
+      reconstruct: true,
+      verify(messages) {
+        assert.equal(messages[0]?.content, [
+          "[User]: start",
+          "[Earlier conversation omitted: 2 history blocks due to prompt size limit]",
+          `[Assistant]: RECENT-CORRECTION ${"x".repeat(23)}`,
+        ].join("\n\n"));
+        assert.deepEqual(messages[1]?.content, [{ type: "text", text: "c".repeat(159_853) }]);
       },
     },
     {
@@ -919,7 +949,10 @@ describe("UTF-8 prompt byte budget and two-stage history folding", () => {
         const historyBudget = DEFAULT_PROMPT_TEXT_BYTE_BUDGET - currentBytes - 2;
         assert.ok(Buffer.byteLength(headSlice, "utf8") <= Math.floor(historyBudget * 0.2));
         assert.ok(headSlice.startsWith("[User]: HEAD_ANCHOR_"));
-        assert.ok(headSlice.includes("[...truncated due to context size limit]"));
+        const truncation = headSlice.match(/\n\n\[History block truncated: (\d+) UTF-8 bytes omitted due to prompt size limit\]$/);
+        assert.ok(truncation?.index !== undefined);
+        const originalHead = serializeConversation(oversizedHeadHistory.slice(0, 1));
+        assert.equal(Number(truncation[1]), Buffer.byteLength(originalHead) - Buffer.byteLength(headSlice.slice(0, truncation.index)));
         assert.ok(prompt.includes("Latest assistant response before current turn."));
       },
     },
@@ -1108,7 +1141,7 @@ describe("UTF-8 prompt byte budget and two-stage history folding", () => {
         assertValidUtf8Strings(messages);
         assert.ok(prompt.includes("# Completed Pi tool results"));
         assert.ok(prompt.includes("BIG_REPLAY_"));
-        assert.ok(prompt.includes("[...truncated due to context size limit]"));
+        assert.match(prompt, /\[Tool result replay truncated: [1-9]\d* UTF-8 bytes omitted due to prompt size limit\]/);
         assert.ok(prompt.endsWith("Use big replay"));
       },
     },
