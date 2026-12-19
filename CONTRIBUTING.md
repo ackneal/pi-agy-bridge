@@ -2,7 +2,9 @@
 
 ## Set up and run checks
 
-Use [Node.js](https://nodejs.org/) 24 or later and [Bun](https://bun.sh/) 1.3.13. From the repository root:
+Use [Node.js](https://nodejs.org/) 24 and [Bun](https://bun.sh/) 1.3.13 to match CI and the release workflow. The published package follows the Node.js requirement of the pinned Pi coding agent. When updating Pi, check `engines.node` and the README requirements together.
+
+From the repository root:
 
 ```bash
 bun install --frozen-lockfile
@@ -26,7 +28,9 @@ Pi loads only the explicitly requested extension and does not save the Pi sessio
 
 The live suite is separate from CI. Run it when you need to check the installed `agy` and the upstream ACP contract. It needs a working `agy` login, network access, and permission to open local sockets and write Antigravity state.
 
-The suite reads the global `pi-agy-bridge` plugin but does not install or refresh it. It reports `SKIP` if the installed plugin is missing or does not match the checkout. To set up the plugin, load the checkout in Pi as shown above and send a synthetic prompt to an Antigravity model before running the suite.
+The suite reads the global `pi-agy-bridge` plugin but does not change it. It reports `SKIP` unless the installed tree matches `plugin/` exactly. To install or refresh it, load this checkout in a fresh Pi session as shown above and send a synthetic prompt to an Antigravity model. This can replace the installed plugin, including local edits, even at the same version. Back up any customizations first.
+
+If the suite still skips the plugin check, compare `plugin/` with `~/.gemini/config/plugins/pi-agy-bridge/`. The installer leaves an otherwise current plugin alone when it contains unrelated extra files, but the live suite rejects extras. Move any extra files you own outside the plugin directory before retrying.
 
 ```bash
 AGY_LIVE_TEST=1 bun run test:live

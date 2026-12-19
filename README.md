@@ -48,7 +48,7 @@ Pi tools -> Results return to the model
 | Requirement | Details |
 | :--- | :--- |
 | **Operating System** | macOS or Linux. Native Windows is not supported. |
-| **Pi Coding Agent** | `@earendil-works/pi-coding-agent`. |
+| **Pi Coding Agent** | `@earendil-works/pi-coding-agent` on Node.js 22.19.0 or later. If your Pi version requires a newer Node.js, use that version. |
 | **Antigravity CLI (`agy`)** | Install and maintain `agy` yourself (`~/.local/bin/agy` or on `PATH`). Verified with `agy 1.5.32`. |
 
 ---

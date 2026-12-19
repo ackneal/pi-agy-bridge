@@ -6,7 +6,12 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 const env: NodeJS.ProcessEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: devNull };
-delete env.GIT_NO_REPLACE_OBJECTS;
+const localEnvVars = execFileSync("git", ["rev-parse", "--local-env-vars"], {
+  env: { PATH: process.env.PATH },
+  encoding: "utf8",
+});
+for (const name of localEnvVars.trim().split(/\r?\n/)) delete env[name];
+
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 
 function fixture(t: TestContext, version = "0.7.1") {
