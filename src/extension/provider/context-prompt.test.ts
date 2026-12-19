@@ -911,6 +911,22 @@ describe("UTF-8 prompt byte budget and two-stage history folding", () => {
       },
     },
     {
+      name: "replay below 80% still preserves the active task across a long assistant update",
+      context: { messages: [
+        { role: "user", content: "old".repeat(4000), timestamp: 0 },
+        assistantText("done"), continuation[2]!, assistantText("m".repeat(41_000)), continuation[3]!,
+        { role: "toolResult", toolName: "read", toolCallId: "left", content: [{ type: "text", text: "漢".repeat(40_000) + "END_LEFT" }], isError: false, timestamp: 5 },
+        continuation[5]!,
+      ] },
+      reconstruct: true, replayToolResultsFrom: 5,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        assert.ok(prompt.includes("[User]: Compare both outputs"));
+        assert.ok(prompt.includes('read(path="left")'));
+        assert.ok(prompt.includes("END_LEFT"));
+      },
+    },
+    {
       name: "near-fit replay keeps the latest task across intervening history and the full result",
       context: { messages: [
         ...continuation.slice(0, 3), assistantText("middle".repeat(1_000)), continuation[3]!,
