@@ -74,31 +74,22 @@ function isAllowedNativeTool(call: ToolCallUpdate, sessionId: string, appDataDir
   return false;
 }
 
-function getEagerMcpCall(call: ToolCallUpdate): { server: string; tool: string; args: unknown; displayTool: string | undefined } | undefined {
-  const fromName = parseEagerPiMcpToolName(call.name);
-  const normalizedTitle = call.title?.trim().replace(/^(?:run|running)\s+/i, "");
-  const fromTitle = parseEagerPiMcpToolName(normalizedTitle);
-  const identity = fromName ?? fromTitle;
+type McpCall = { server: string; tool: string; args: unknown; conflictingIdentity: boolean };
+
+function getEagerMcpCall(call: ToolCallUpdate, allowedToolNames: ReadonlySet<string>): McpCall | undefined {
+  const title = call.title?.trim().replace(/^(?:run|running)\s+/i, "");
+  const metadata = call._meta?.mcp;
+  const identity = parseEagerPiMcpToolName(call.name) ?? parseEagerPiMcpToolName(title) ??
+    (isRegisteredPiMcpTool(metadata, allowedToolNames) ? metadata : undefined);
   if (!identity) return undefined;
 
-  let displayTool: string | undefined;
-  if (typeof normalizedTitle === "string") {
-    if (normalizedTitle.startsWith(PI_EAGER_MCP_PREFIX)) {
-      displayTool = normalizedTitle.slice(PI_EAGER_MCP_PREFIX.length);
-    } else if (call.name?.startsWith(PI_EAGER_MCP_PREFIX)) {
-      displayTool = undefined;
-    }
-  }
-
-  return {
-    server: identity.server,
-    tool: identity.tool,
-    args: call.rawInput,
-    displayTool,
-  };
+  const eagerName = `${PI_EAGER_MCP_PREFIX}${identity.tool}`;
+  const conflictingIdentity = call.name != null && call.name !== eagerName ||
+    title?.startsWith("mcp_") === true && title !== eagerName;
+  return { server: identity.server, tool: identity.tool, args: call.rawInput, conflictingIdentity };
 }
 
-function getWrappedMcpCall(call: ToolCallUpdate): { server: string; tool: string; args: unknown; displayTool: string | undefined } | undefined {
+function getWrappedMcpCall(call: ToolCallUpdate): McpCall | undefined {
   if (!record(call.rawInput)) return undefined;
 
   const { ServerName: server, ToolName: tool } = call.rawInput;
@@ -108,11 +99,14 @@ function getWrappedMcpCall(call: ToolCallUpdate): { server: string; tool: string
   const displayTool = title?.startsWith("MCP Tool ") ? title.slice("MCP Tool ".length) : undefined;
   if (call.name !== "call_mcp_tool" && title !== "call_mcp_tool" && displayTool === undefined) return undefined;
 
-  return { server, tool, args: "Arguments" in call.rawInput ? call.rawInput.Arguments : call.rawInput, displayTool };
+  return {
+    server, tool, args: "Arguments" in call.rawInput ? call.rawInput.Arguments : call.rawInput,
+    conflictingIdentity: displayTool !== undefined && displayTool !== tool,
+  };
 }
 
-function getMcpCall(call: ToolCallUpdate): { server: string; tool: string; args: unknown; displayTool: string | undefined } | undefined {
-  return getWrappedMcpCall(call) ?? getEagerMcpCall(call);
+function getMcpCall(call: ToolCallUpdate, allowedToolNames: ReadonlySet<string>): McpCall | undefined {
+  return getWrappedMcpCall(call) ?? getEagerMcpCall(call, allowedToolNames);
 }
 
 type ObservedCall = {
@@ -182,8 +176,7 @@ export class EventProcessor {
       };
       if (prior?.call._meta) call._meta = { ...prior.call._meta, ...update._meta };
       if (record(before)) call._meta = { ...call._meta, mcp: record(after) ? { ...before, ...after } : before };
-      const currentMcp = getMcpCall(call) ??
-        (isRegisteredPiMcpTool(call._meta?.mcp, this.allowedToolNames) ? call._meta.mcp : undefined);
+      const currentMcp = getMcpCall(call, this.allowedToolNames);
       const identity = prior?.identity ?? (currentMcp && { server: currentMcp.server, tool: currentMcp.tool });
       this.calls.set(id, { call, identity });
       if (identity && currentMcp && (identity.server !== currentMcp.server || identity.tool !== currentMcp.tool)) {
@@ -211,10 +204,9 @@ export class EventProcessor {
       return;
     }
 
-    const identified = getMcpCall(call);
+    const identified = getMcpCall(call, this.allowedToolNames);
     if (identified) {
-      if (!isRegisteredPiMcpTool(identified, this.allowedToolNames) ||
-        identified.displayTool !== undefined && identified.displayTool !== identified.tool ||
+      if (!isRegisteredPiMcpTool(identified, this.allowedToolNames) || identified.conflictingIdentity ||
         record(mcp) && (mcp.server !== undefined && mcp.server !== identified.server ||
           mcp.tool !== undefined && mcp.tool !== identified.tool)) {
         this.warn(call, emit);
@@ -222,7 +214,6 @@ export class EventProcessor {
       return;
     }
 
-    if (isRegisteredPiMcpTool(mcp, this.allowedToolNames)) return;
     if (isAllowedNativeTool(call, this.sessionId, this.appDataDir)) return;
     if (final && (call.title !== undefined || call.kind !== undefined || call.rawInput !== undefined || call._meta !== undefined || call.name !== undefined)) {
       this.warn(call, emit);
@@ -235,7 +226,7 @@ export class EventProcessor {
     if (entry) entry.warned = true;
 
     const mcp = call._meta?.mcp;
-    const identified = getMcpCall(call);
+    const identified = getMcpCall(call, this.allowedToolNames);
     const name = record(mcp) && typeof mcp.tool === "string"
       ? mcp.tool : identified?.tool ?? (call.name?.trim() || "unknown tool");
     const args = record(mcp) && record(call.rawInput) && record(call.rawInput.arguments)
