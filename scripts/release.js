@@ -95,8 +95,12 @@ function verifyCommitInputs(base, contents) {
   const expectedStatus = manifestPaths.map((path) => ` M ${path}`).join("\n");
   if (workingTreeStatus() !== expectedStatus) throw new Error("Unexpected working tree or index changes during release.");
 
+  verifyManifestContents(contents, "changed during release checks");
+}
+
+function verifyManifestContents(contents, reason) {
   for (const [i, path] of manifestPaths.entries()) {
-    if (readFileSync(join(root, path), "utf8") !== contents[i]) throw new Error(`${path} changed during release checks.`);
+    if (readFileSync(join(root, path), "utf8") !== contents[i]) throw new Error(`${path} ${reason}.`);
   }
 }
 
@@ -127,7 +131,8 @@ function release() {
   }
 
   const base = git("rev-parse", "HEAD");
-  const manifests = manifestPaths.map((path) => JSON.parse(run("git", ["cat-file", "blob", `${base}:${path}`], true)));
+  const baseContents = manifestPaths.map((path) => run("git", ["cat-file", "blob", `${base}:${path}`], true));
+  const manifests = baseContents.map((content) => JSON.parse(content));
   const current = manifests[0].version;
   const version = nextVersion(current, request);
   const tag = `v${version}`;
@@ -142,6 +147,8 @@ function release() {
 
   const contents = manifests.map((manifest) => `${JSON.stringify({ ...manifest, version }, null, 2)}\n`);
   const message = `Release ${tag}`;
+  verifyManifestContents(baseContents, "differs from the release base");
+
   let recovery = "Review local changes before retrying; the version manifests may have changed.";
   try {
     for (const [i, path] of manifestPaths.entries()) writeFileSync(join(root, path), contents[i]);

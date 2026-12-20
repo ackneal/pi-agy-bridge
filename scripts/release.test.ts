@@ -138,6 +138,15 @@ for (const row of [
     arrange: ({ repo }: ReturnType<typeof fixture>) => writeFileSync(join(repo, "untracked.txt"), "dirty"),
     expected: /must be clean/,
   },
+  ...["package.json", "plugin/plugin.json"].map((path) => ({
+    name: `a hidden edit to ${path}`,
+    arrange: ({ repo }: ReturnType<typeof fixture>) => {
+      git(repo, "update-index", "--assume-unchanged", path);
+      writeFileSync(join(repo, path), " ", { flag: "a" });
+      assert.equal(git(repo, "--no-optional-locks", "status", "--porcelain"), "");
+    },
+    expected: /differs from the release base/,
+  })),
   {
     name: "remote main advanced without updating the tracking ref",
     arrange: ({ repo, origin, nextOriginCommit }: ReturnType<typeof fixture>) => {
