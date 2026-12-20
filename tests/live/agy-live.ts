@@ -25,6 +25,7 @@ import { Driver } from "../../src/extension/drivers/cli/driver.ts";
 import { resolveModelAndEffort } from "../../src/extension/drivers/cli/session.ts";
 import { prepareBridgeMessages, prepareSystemMessages } from "../../src/extension/provider/context-prompt.ts";
 import { PiRuntimeOutput } from "../../src/extension/provider/output.ts";
+import { standaloneContext } from "../../src/extension/provider/standalone-context.ts";
 import { Turn } from "../../src/extension/provider/turn.ts";
 import { validateAgyVersion } from "../../src/extension/runtime/version.ts";
 import { LiveSession, LiveSessionRegistry } from "../../src/extension/session/session.ts";
@@ -43,16 +44,19 @@ import {
   computeExitCode,
   createIsolatedAppDataDir,
   createLiveBrokerRoot,
+  createRebuildProbe,
   createSolidPngBase64,
   findOffloadedPayload,
   finishLiveCleanup,
   formatLiveSummaryTable,
   isLiveTestOptedIn,
+  liveRoundCalls,
   redactSensitiveText,
   removeIsolatedAppDataDir,
   removeTempWorkspace,
   requireInstalledLivePlugin,
   runLiveCleanup,
+  verifyHandoffUsage,
   verifySwatches,
   waitForCancellationCleanup,
   type LiveCheckResult,
@@ -302,20 +306,7 @@ class LiveTurnHarness {
             throw new Error("Runtime is waiting for Pi tool results, but no matching result was returned");
           }
           turn.openToolDispatch();
-          const submissionContext: Context = standalone
-            ? {
-                messages: params.context.messages.flatMap((message) => {
-                  if (message.role === "system") return [];
-                  const content = typeof message.content === "string"
-                    ? message.content
-                    : message.content.filter(
-                        (part): part is TextContent | ImageContent =>
-                          part.type === "text" || part.type === "image",
-                      );
-                  return [{ role: "user" as const, content, timestamp: message.timestamp }];
-                }),
-              }
-            : params.context;
+          const submissionContext = standalone ? standaloneContext(params.context, systemMessages) : params.context;
           const bridgeMessages = prepareBridgeMessages(
             submissionContext,
             runtime.reconstructContext,
@@ -369,6 +360,7 @@ class LiveTurnHarness {
         messages: [...messages],
         tools,
       };
+      const eventStart = runtimeEvents.length;
       const assistant = await this.runSingleTurn({
         model: params.model,
         context,
@@ -381,20 +373,12 @@ class LiveTurnHarness {
         runtimeEvents,
       });
 
+      params.signal.throwIfAborted();
       messages.push(assistant);
       finalAssistant = assistant;
 
-      if (assistant.stopReason === "error") {
-        throw new Error(assistant.errorMessage ?? "Assistant turn ended with stopReason=error");
-      }
-      if (assistant.stopReason !== "toolUse") {
-        break;
-      }
-
-      const calls = assistant.content.filter((block): block is ToolCall => block.type === "toolCall");
-      if (calls.length === 0) {
-        break;
-      }
+      const calls = liveRoundCalls(assistant, runtimeEvents.slice(eventStart), maxRounds - round);
+      if (!calls.length) break;
 
       for (const call of calls) {
         toolCallsExecuted.push(call);
@@ -476,7 +460,9 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
     );
 
     try {
-      const detail = await fn(AbortSignal.any([suiteSignal, controller.signal]));
+      const signal = AbortSignal.any([suiteSignal, controller.signal]);
+      const detail = await fn(signal);
+      signal.throwIfAborted();
       results.push({
         id,
         name,
@@ -508,11 +494,11 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
   }
 
   try {
-    brokerRoot = await createLiveBrokerRoot();
-    process.env.TMPDIR = brokerRoot.root;
-
     // 1) Discovery & ACP Contract (0 prompts)
     await runScenario("1", "Discovery & ACP Contract", async (signal) => {
+      brokerRoot = await createLiveBrokerRoot();
+      process.env.TMPDIR = brokerRoot.root;
+
       const executable = harness.driver.detectExecutable();
       if (!executable) {
         throw new LiveSkipError("Antigravity CLI executable `agy` not found in PATH or ~/.local/bin/agy");
@@ -739,14 +725,8 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
       requireScenario(/\bDONE\b/i.test(observed.assistantText) && observed.assistantText.includes(errorNonce),
         "The assistant did not acknowledge completion and return the error-result diagnostic code.");
 
-      const usages = [observed.finalAssistant.usage, ...observed.accountingUsages];
-      for (const event of observed.runtimeEvents) {
-        if (event.type === "accounting" || event.type === "usage") usages.push(event.usage);
-      }
-      const positiveTokens = usages.find(({ totalTokens }) => Number.isFinite(totalTokens) && totalTokens > 0)?.totalTokens;
-      requireScenario(positiveTokens, "No positive token count was observed after tool handoff.");
-
-      return `tools=${observed.toolCallsExecuted.length}, positive token count=${positiveTokens}`;
+      const promptTokens = verifyHandoffUsage(observed);
+      return `tools=${observed.toolCallsExecuted.length}, prompt tokens=${promptTokens}`;
     });
 
     // 4) >100KB Offload
@@ -905,8 +885,8 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
       requireScenario(turn2.finalAssistant.responseId === firstConvId, "Resume did not preserve the conversation ID.");
       requireScenario(turn2.assistantText.includes(resumeToken), "The resumed session did not recall the token.");
 
-      // (b) >210KB synthetic history + trailing REBUILD_CANARY_<hex> rebuilds cleanly
-      const rebuildCanary = `REBUILD_CANARY_${randomBytes(8).toString("hex")}`;
+      // (b) Verify recent history and the end of the latest request independently.
+      const rebuild = createRebuildProbe();
       const syntheticHistory: Message[] = [];
       let totalHistoryBytes = 0;
       let turnIndex = 0;
@@ -943,12 +923,12 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
       syntheticHistory.push(
         {
           role: "user",
-          content: `Recent context fact: the active rebuild canary is ${rebuildCanary}.`,
+          content: `Recent context fact: the active rebuild canary is ${rebuild.historyToken}.`,
           timestamp: Date.now() - 500,
         },
         {
           role: "assistant",
-          content: [{ type: "text", text: `Noted active rebuild canary ${rebuildCanary}.` }],
+          content: [{ type: "text", text: `Noted active rebuild canary ${rebuild.historyToken}.` }],
           api: "agy" as any,
           provider: "agy",
           model: selectedModel.id,
@@ -966,7 +946,7 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
         },
         {
           role: "user",
-          content: "Reply with the exact REBUILD_CANARY_<hex> from our recent context.",
+          content: rebuild.request,
           timestamp: Date.now(),
         },
       );
@@ -979,7 +959,7 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
         initialMessages: syntheticHistory,
       });
       await harness.registry.remove(rebuildSessionId);
-      requireScenario(rebuilt.assistantText.includes(rebuildCanary), "The rebuilt turn did not recall the token.");
+      rebuild.verify(rebuilt.assistantText);
 
       // (c) SessionMode.Standalone (pi-standalone, 0 tools) summarizes cleanly
       const standaloneToken = `STANDALONE_${randomBytes(4).toString("hex")}`;

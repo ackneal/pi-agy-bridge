@@ -27,17 +27,20 @@ import {
   computeExitCode,
   createIsolatedAppDataDir,
   createLiveBrokerRoot,
+  createRebuildProbe,
   createSolidPng,
   createSolidPngBase64,
   findOffloadedPayload,
   finishLiveCleanup,
   formatLiveSummaryTable,
   isLiveTestOptedIn,
+  liveRoundCalls,
   redactSensitiveText,
   removeIsolatedAppDataDir,
   removeTempWorkspace,
   requireInstalledLivePlugin,
   runLiveCleanup,
+  verifyHandoffUsage,
   verifySwatches,
   waitForCancellationCleanup,
   type LiveCheckStatus,
@@ -81,6 +84,111 @@ describe("opt-in guard", () => {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.trim(), LIVE_OPT_IN_SKIP_MESSAGE);
   });
+});
+
+test("missing POSIX broker isolation skips all scenarios without launching agy", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "agy-live-no-uid-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const result = spawnSync(process.execPath, [
+    "--experimental-transform-types", "--import=data:text/javascript,delete%20process.getuid", liveRunnerPath,
+  ], {
+    env: { ...process.env, HOME: home, GEMINI_HOME: home, TMPDIR: home, PATH: "", AGY_LIVE_TEST: "1" },
+    encoding: "utf8", timeout: 10_000,
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Live broker isolation requires a POSIX runtime/);
+  assert.match(result.stdout, /FAIL=0 INCONCLUSIVE=0 SKIP=7/);
+  assert.deepEqual(await fs.readdir(home), []);
+});
+
+describe("ordinary live rounds", () => {
+  const call = { type: "toolCall", id: "id", name: "ping", arguments: {} } as const;
+  for (const row of [
+    { stop: "stop", remaining: 0, expected: [] },
+    { stop: "aborted", remaining: 1, error: /did not finish/ },
+    { stop: "length", remaining: 1, error: /did not finish/ },
+    { stop: "toolUse", remaining: 1, expected: [call] },
+    { stop: "toolUse", remaining: 0, error: /round limit/ },
+    { stop: "toolUse", remaining: 1, noCall: true, error: /without a call/ },
+  ] as const) {
+    test(`${row.stop} with ${row.remaining} rounds remaining: ${"error" in row ? row.error : "accepted"}`, () => {
+      const check = () => liveRoundCalls({
+        stopReason: row.stop,
+        content: [{ type: "text", text: "expected-token" }, ...(row.stop === "toolUse" && !("noCall" in row) ? [call] : [])],
+      }, [], row.remaining);
+
+      if ("error" in row) assert.throws(check, { constructor: LiveScenarioError, message: row.error });
+      else assert.deepEqual(check(), row.expected);
+    });
+  }
+
+  for (const row of [
+    { cause: new Error("HTTP 503 private-output"), status: "INCONCLUSIVE" },
+    { cause: new Error("private-output"), status: "FAIL" },
+    { cause: new AggregateError([new Error("503 private-output")], "ACP cleanup failed"), status: "FAIL" },
+  ]) {
+    test(`post-tool ${row.cause.message} is ${row.status} without raw diagnostics`, () => {
+      const check = () => liveRoundCalls({
+        stopReason: "error", errorMessage: "ACP turn failed (execution outcome unknown after tool activity; automatic replay disabled)", content: [],
+      }, [{ type: "complete", reason: "error", cause: row.cause, resumable: false }], 1);
+
+      assert.throws(check, (error) => {
+        const outcome = classifyLiveOutcome(error);
+        assert.equal(outcome.status, row.status);
+        assert.doesNotMatch(outcome.reason, /private-output/);
+        return true;
+      });
+    });
+  }
+});
+
+test("rebuild requires both the history token and a unique latest-request suffix", () => {
+  const probe = createRebuildProbe();
+  const tail = probe.request.match(/REQUEST_[a-f0-9]+$/)?.[0];
+  assert.ok(tail);
+  assert.equal(probe.request.indexOf(tail), probe.request.length - tail.length);
+  assert.ok(!probe.request.includes(probe.historyToken));
+  assert.notEqual(probe.request, createRebuildProbe().request);
+
+  assert.throws(() => probe.verify(probe.historyToken), /latest request token/);
+  assert.throws(() => probe.verify(tail), /history token/);
+  probe.verify(`${probe.historyToken} ${tail}`);
+});
+
+describe("tool handoff usage", () => {
+  const usage = (totalTokens: number, output = 0) => ({
+    input: totalTokens - output, output, cacheRead: 0, cacheWrite: 0, totalTokens,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  });
+  for (const row of [
+    { name: "positive context only", context: 42, error: /positive prompt accounting/ },
+    { name: "zero prompt total", context: 42, total: 0, last: 4, error: /positive prompt accounting/ },
+    { name: "missing snapshot", total: 10, error: /last-call usage/ },
+    { name: "snapshot exceeds total", total: 3, last: 4, error: /last-call usage/ },
+    { name: "invalid context count", context: NaN, total: 10, last: 4, error: /context usage/ },
+    { name: "context substituted for assistant", context: 42, total: 10, last: 4, assistant: 42, error: /split/ },
+    { name: "context matches last total but not output", context: 4, total: 10, last: 4, output: 2, error: /split/ },
+    { name: "earlier calls match total but not output", total: 10, last: 4, earlierOutput: 2, error: /split/ },
+    { name: "missing earlier calls", total: 10, last: 4, earlier: 0, error: /split/ },
+    { name: "separate context and accounting", context: 42, total: 10, last: 4 },
+    { name: "no context update", total: 10, last: 4 },
+  ]) {
+    test(row.name, () => {
+      const check = () => verifyHandoffUsage({
+        runtimeEvents: [
+          ...(row.context === undefined ? [] : [{ type: "usage" as const, usage: usage(row.context) }]),
+          ...(row.total === undefined ? [] : [{ type: "accounting" as const, usage: usage(row.total, row.output),
+            ...(row.last === undefined ? {} : { lastCallUsage: usage(row.last, row.output) }) }]),
+        ],
+        finalAssistant: { usage: usage(row.assistant ?? 4) },
+        accountingUsages: row.earlier === 0 ? [] : [usage(6, row.earlierOutput)],
+      });
+
+      if (row.error) assert.throws(check, { constructor: LiveScenarioError, message: row.error });
+      else assert.equal(check(), row.total);
+    });
+  }
 });
 
 describe("verifySwatches", () => {

@@ -3,10 +3,13 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import type { AssistantMessage, ToolCall, Usage } from "@earendil-works/pi-ai";
+import type { RuntimeEvent } from "../../src/extension/drivers/types.ts";
 import { AGY_APP_DATA_DIR, resolveGeminiHome } from "../../src/extension/drivers/cwd.ts";
 import { comparePluginAssets, readPluginManifest } from "../../src/extension/discovery/plugin-install.ts";
 import { isAuthRequiredError } from "../../src/extension/drivers/cli/auth.ts";
 import { PreparationCleanupError } from "../../src/extension/drivers/cli/session.ts";
+import { splitPromptUsage } from "../../src/extension/provider/usage-accounting.ts";
 import type { LiveSession } from "../../src/extension/session/session.ts";
 import { AuthenticationRequiredError, CompatibilityError } from "../../src/extension/shared/types.ts";
 
@@ -150,6 +153,67 @@ export async function requireInstalledLivePlugin(pluginDir: string, homeDir = os
 export class LiveCleanupError extends Error {}
 
 export class LiveScenarioError extends Error {}
+
+export function liveRoundCalls(
+  assistant: Pick<AssistantMessage, "stopReason" | "errorMessage" | "content">,
+  turnEvents: readonly RuntimeEvent[],
+  roundsRemaining: number,
+): ToolCall[] {
+  if (assistant.stopReason === "stop") return [];
+  if (assistant.stopReason === "error") {
+    const completion = turnEvents.find((event) => event.type === "complete");
+    const cause = completion?.reason === "error" ? completion.cause ?? completion.error : undefined;
+    throw new Error(assistant.errorMessage ?? "Assistant turn failed", { cause });
+  }
+  if (assistant.stopReason !== "toolUse") throw new LiveScenarioError("The assistant turn did not finish.");
+  if (roundsRemaining <= 0) throw new LiveScenarioError("The assistant exceeded the tool round limit.");
+
+  const calls = assistant.content.filter((block): block is ToolCall => block.type === "toolCall");
+  if (!calls.length) throw new LiveScenarioError("The assistant requested tool use without a call.");
+  return calls;
+}
+
+export function verifyHandoffUsage(observed: {
+  runtimeEvents: readonly RuntimeEvent[];
+  finalAssistant: Pick<AssistantMessage, "usage">;
+  accountingUsages: readonly Usage[];
+}): number {
+  for (const event of observed.runtimeEvents) {
+    if (event.type === "usage" && (!Number.isFinite(event.usage.totalTokens) || event.usage.totalTokens <= 0)) {
+      throw new LiveScenarioError("Invalid context usage after tool handoff.");
+    }
+  }
+
+  const accounting = observed.runtimeEvents.find((event) => event.type === "accounting");
+  if (!accounting || !Number.isFinite(accounting.usage.totalTokens) || accounting.usage.totalTokens <= 0) {
+    throw new LiveScenarioError("No positive prompt accounting was observed after tool handoff.");
+  }
+  const last = accounting.lastCallUsage;
+  const remainder = last && splitPromptUsage(accounting.usage, last);
+  if (!last || !remainder) throw new LiveScenarioError("Missing or inconsistent last-call usage after tool handoff.");
+
+  // Pi estimates costs separately, but the token breakdown must survive unchanged.
+  for (const field of ["totalTokens", "input", "output", "cacheRead", "cacheWrite", "reasoning", "cacheWrite1h"] as const) {
+    const earlier = observed.accountingUsages.reduce((sum, usage) => sum + (usage[field] ?? 0), 0);
+    if ((observed.finalAssistant.usage[field] ?? 0) !== (last[field] ?? 0) || earlier !== (remainder[field] ?? 0)) {
+      throw new LiveScenarioError("The assistant and earlier calls did not match the prompt accounting split.");
+    }
+  }
+  return accounting.usage.totalTokens;
+}
+
+export function createRebuildProbe() {
+  const historyToken = `REBUILD_CANARY_${randomBytes(8).toString("hex")}`;
+  const requestToken = `REQUEST_${randomBytes(8).toString("hex")}`;
+  return {
+    historyToken,
+    request: `Reply with the exact REBUILD_CANARY_<hex> from recent context and this request token: ${requestToken}`,
+    verify(answer: string) {
+      if (!answer.includes(historyToken)) throw new LiveScenarioError("The rebuilt turn did not recall the history token.");
+      if (!answer.includes(requestToken)) throw new LiveScenarioError("The rebuilt turn did not return the latest request token.");
+    },
+  };
+}
 
 export function verifySwatches(
   observed: { toolCallsExecuted: readonly { name: string }[]; finalAssistant: { stopReason: string }; assistantText: string },

@@ -10,6 +10,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { BridgeIPC } from "../bridge/ipc.ts";
 import { Connection as CliConnection } from "../drivers/cli/connection.ts";
 import { Driver as CliDriver } from "../drivers/cli/driver.ts";
+import { serializeContent } from "../drivers/cli/runtime.ts";
+import { DEFAULT_PROMPT_TEXT_BYTE_BUDGET } from "./context-prompt.ts";
 import { AgyAuthentication, createAgyBridgeCredential, getAgyBridgeAuthEnvironment } from "./auth.ts";
 import { SessionMode } from "../drivers/types.ts";
 import type { BridgeDriver, DriverSession, RuntimeEvent } from "../drivers/types.ts";
@@ -349,7 +351,7 @@ describe("standalone compaction", () => {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   } as Model<any>;
 
-  for (const outcome of ["success", "error", "blocked-tool", "abort", "delayed-abort", "preparation-error"] as const) {
+  for (const outcome of ["success", "long-summary", "error", "blocked-tool", "abort", "delayed-abort", "preparation-error"] as const) {
     test(`cli standalone native summary: ${outcome}`, async (t) => {
       const id = "cli" as const;
         const controller = new AbortController();
@@ -385,6 +387,13 @@ describe("standalone compaction", () => {
               abort: async () => { disposed++; running = false; },
               async submit(submission) {
                 assert.equal(submission.messages.length > 0, true);
+                if (outcome === "long-summary") {
+                  const [block] = serializeContent(submission.messages);
+                  assert.ok(block?.type === "text");
+                  assert.ok(Buffer.byteLength(block.text) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+                  assert.doesNotMatch(block.text, /\uFFFD/);
+                  assert.match(block.text, /^<conversation>\n.*Original conversation detail.*omitted.*Latest fact.*<\/conversation>.*Prior summary.*Focus here$/s);
+                }
                 assert.equal(submission.beforeInput(), true);
                 if (outcome === "abort") { controller.abort(); return; }
                 if (outcome === "delayed-abort") { submitReturned?.(); return; }
@@ -416,14 +425,16 @@ describe("standalone compaction", () => {
         t.mock.method(bridge.liveSessions, "getOrCreate", () => { assert.fail("standalone request must not enter live registry"); });
 
         let streamResult: ReturnType<ReturnType<typeof streamProvider>["result"]> | undefined;
-        const summarize = () => generateSummaryWithUsage([{ role: "user", content: "Original conversation detail", timestamp: 1 }], compactionSummaryModel, 2048, undefined, undefined, controller.signal, undefined, undefined, undefined,
+        const long = outcome === "long-summary";
+        const content = "Original conversation detail" + (long ? "🍐字".repeat(35_000) + "Latest fact" : "");
+        const summarize = () => generateSummaryWithUsage([{ role: "user", content, timestamp: 1 }], compactionSummaryModel, 2048, undefined, undefined, controller.signal, long ? "Focus here" : undefined, long ? "Prior summary" : undefined, undefined,
           (selected, context, options) => {
             const stream = streamProvider(selected, context, options, bridge);
             streamResult = stream.result();
             return stream;
           });
 
-        if (outcome === "success") assert.equal((await summarize()).text, "Concise summary");
+        if (outcome === "success" || long) assert.equal((await summarize()).text, "Concise summary");
         else if (outcome === "abort") { await summarize(); assert.equal(controller.signal.aborted, true); }
         else if (outcome === "delayed-abort") {
           const summary = summarize();
