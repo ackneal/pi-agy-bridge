@@ -936,7 +936,8 @@ describe("UTF-8 prompt byte budget and two-stage history folding", () => {
       reconstruct: true, replayToolResultsFrom: 5,
       verify(messages, prompt) {
         assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
-        assert.ok(prompt.includes("[Earlier conversation omitted: 3 history blocks due to prompt size limit]"));
+        assert.ok(prompt.includes("[User]: old task\n\n[Assistant]: done"));
+        assert.ok(prompt.includes("[Earlier conversation omitted: 1 history blocks due to prompt size limit]"));
         assert.ok(prompt.includes("[User]: Compare both outputs"));
         assert.ok(prompt.includes('read(path="left")'));
         assert.ok(prompt.includes("END_LEFT"));
@@ -954,6 +955,36 @@ describe("UTF-8 prompt byte budget and two-stage history folding", () => {
         assert.ok(prompt.includes("END_TASK"));
         assert.ok(prompt.includes('read(path="right")'));
         assert.ok(prompt.includes("[Tool result replay truncated:"));
+      },
+    },
+    {
+      name: "continuation preserves consecutive user instructions before an oversized replay",
+      context: { messages: [
+        ...continuation.slice(0, 2),
+        { role: "user", content: "Review only; do not edit", timestamp: 3 },
+        ...continuation.slice(2),
+      ] },
+      reconstruct: true, replayToolResultsFrom: 5,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        assert.ok(prompt.includes("[User]: Review only; do not edit\n\n[User]: Compare both outputs"));
+        assert.ok(prompt.includes('read(path="right") — ERROR: unavailable'));
+        assert.ok(prompt.includes("[Tool result replay truncated:"));
+      },
+    },
+    {
+      name: "continuation preserves folded history and latest calls with a small replay",
+      context: { messages: [
+        continuation[0]!, assistantText("x".repeat(170_000)), assistantText("Retained evidence"),
+        continuation[2]!, ...assistantToolBatch(1, 2),
+      ] },
+      reconstruct: true, replayToolResultsFrom: 5,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        assert.ok(prompt.includes("[Assistant]: Retained evidence"));
+        assert.ok(prompt.includes("[User]: Compare both outputs"));
+        assert.ok(prompt.includes("echo group_1_call_1_"));
+        assert.ok(prompt.endsWith("> ok"));
       },
     },
     {
