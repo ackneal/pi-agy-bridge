@@ -732,19 +732,30 @@ function shareBlockBudget(blocks: string[], budget: number, label: string): stri
 }
 
 function continuationHistory(parts: (string | ResolvedToolCall[])[], budget: number, remaining: number): string {
+  const protectedParts = parts.slice();
   const anchors: string[] = [];
+  let inUserTurn = false;
   for (let index = parts.length - 1; index >= 0; index--) {
     const part = parts[index]!;
     if (typeof part === "string" && part.startsWith("[User]: ")) {
-      anchors.unshift(part);
-      break;
+      anchors.push(part);
+      inUserTurn = true;
+      continue;
     }
-    if (Array.isArray(part) && !anchors.length) anchors.push(formatConversationPart(part));
+    if (inUserTurn) break;
+    if (Array.isArray(part) && !anchors.length) {
+      // Keep the latest calls out of the tool-group collapse pass.
+      const calls = formatConversationPart(part);
+      protectedParts[index] = calls;
+      anchors.push(calls);
+    }
   }
-  const folded = foldConversationHistory(parts, remaining);
+
+  const folded = foldConversationHistory(protectedParts, remaining);
   const padded = BLOCK_SEPARATOR + folded + BLOCK_SEPARATOR;
   if (anchors.every((anchor) => padded.includes(BLOCK_SEPARATOR + anchor + BLOCK_SEPARATOR))) return folded;
 
+  anchors.reverse();
   const omitted = parts.length - anchors.length;
   const marker = omitted ? formatOmittedMessagesMarker(omitted) : "";
   const prefixBytes = marker ? utf8Bytes(marker) + BLOCK_SEPARATOR_BYTES : 0;
