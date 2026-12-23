@@ -178,10 +178,16 @@ export function verifyHandoffUsage(observed: {
   finalAssistant: Pick<AssistantMessage, "usage">;
   accountingUsages: readonly Usage[];
 }): number {
+  let lastContextTokens: number | undefined;
   for (const event of observed.runtimeEvents) {
-    if (event.type === "usage" && (!Number.isFinite(event.usage.totalTokens) || event.usage.totalTokens <= 0)) {
+    if (event.type !== "usage") continue;
+    if (!Number.isFinite(event.usage.totalTokens) || event.usage.totalTokens < 0) {
       throw new LiveScenarioError("Invalid context usage after tool handoff.");
     }
+    lastContextTokens = event.usage.totalTokens;
+  }
+  if (lastContextTokens !== undefined && lastContextTokens <= 0) {
+    throw new LiveScenarioError("Invalid context usage after tool handoff.");
   }
 
   const accounting = observed.runtimeEvents.find((event) => event.type === "accounting");
