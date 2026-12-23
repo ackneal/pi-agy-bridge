@@ -29,6 +29,7 @@ const connection = acp.agent()
     const names = broker.listTools().map((tool) => tool.name).sort();
     let result: McpToolResult;
     if (input.includes("## Tool result: tool_search")) {
+      assert.match(input, /\[User\]: Look up the fixture/);
       assert.match(input, /fixture-search-completed/);
       assert.deepEqual(names, ["fixture_lookup", "tool_search"]);
       const denied = await broker.callTool("fixture_revoked") as McpToolResult;

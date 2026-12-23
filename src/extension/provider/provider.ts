@@ -30,7 +30,8 @@ import { collectDoctorReport, type DoctorOptions } from "./doctor.ts";
 import { cleanupLegacyManagedAcpCache } from "./legacy-acp-cleanup.ts";
 import { ProgressStatus } from "./progress.ts";
 import { prepareBridgeMessages, prepareSystemMessages } from "./context-prompt.ts";
-import { SessionMode, type ContentPart } from "../drivers/types.ts";
+import { standaloneContext } from "./standalone-context.ts";
+import { SessionMode } from "../drivers/types.ts";
 
 export function streamProvider(
   model: Model<any>,
@@ -141,12 +142,7 @@ export function streamProvider(
 
       turn.openToolDispatch();
 
-      const submissionContext: Context = standalone ? { messages: context.messages.flatMap((message) => {
-        if (message.role === "system") return [];
-        const content = typeof message.content === "string" ? message.content
-          : message.content.filter((part): part is ContentPart => part.type === "text" || part.type === "image");
-        return [{ role: "user" as const, content, timestamp: message.timestamp }];
-      }) } : context;
+      const submissionContext = standalone ? standaloneContext(context, systemMessages) : context;
       const messages = prepareBridgeMessages(submissionContext, runtime.reconstructContext, syncedMessageCount, systemMessages, runtime.replayToolResultsFrom);
       await turn.send({ model, options, messages });
     } catch (error) {

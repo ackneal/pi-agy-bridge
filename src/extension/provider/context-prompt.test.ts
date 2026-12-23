@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { describe, it } from "node:test";
 import type { AssistantMessage, Context, Message, Tool } from "@earendil-works/pi-ai";
-import { prepareBridgeMessages, serializeConversation, serializeToolSnippets } from "./context-prompt.ts";
+import { DEFAULT_PROMPT_TEXT_BYTE_BUDGET, prepareBridgeMessages, serializeConversation, serializeToolSnippets } from "./context-prompt.ts";
 import { serializeContent, serializePrompt } from "../drivers/cli/runtime.ts";
 
 describe("conversation history reconstruction", () => {
@@ -727,6 +727,620 @@ describe("serializeToolSnippets", () => {
   for (const row of cases) {
     it(row.name, () => {
       assert.equal(serializeToolSnippets(row.tools), row.expected);
+    });
+  }
+});
+
+describe("UTF-8 prompt byte budget and two-stage history folding", () => {
+  const metadata: Pick<AssistantMessage, "api" | "provider" | "model" | "usage"> = {
+    api: "agy",
+    provider: "agy",
+    model: "test",
+    usage: {
+      input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+  };
+
+  const assistantText = (text: string, timestamp = 2): AssistantMessage => ({
+    ...metadata,
+    role: "assistant",
+    content: [{ type: "text", text }],
+    stopReason: "stop",
+    timestamp,
+  });
+
+  const assistantToolBatch = (groupIndex: number, callCount: number): Message[] => {
+    const calls = Array.from({ length: callCount }, (_, index) => ({
+      type: "toolCall" as const,
+      id: `call-${groupIndex}-${index}`,
+      name: "bash",
+      arguments: {
+        command: `echo group_${groupIndex}_call_${index}_${"x".repeat(240)}`,
+      },
+    }));
+    const results: Message[] = calls.map((call) => ({
+      role: "toolResult" as const,
+      toolCallId: call.id,
+      toolName: "bash",
+      content: [{ type: "text" as const, text: "ok" }],
+      isError: false,
+      timestamp: groupIndex * 10 + 2,
+    }));
+    return [
+      {
+        ...metadata,
+        role: "assistant",
+        content: calls,
+        stopReason: "stop",
+        timestamp: groupIndex * 10 + 1,
+      },
+      ...results,
+    ];
+  };
+
+  function nonSystemTextBytes(messages: readonly ReturnType<typeof prepareBridgeMessages>[number][]): number {
+    const nonSystem = messages.filter((message) => message.role !== "system");
+    return Buffer.byteLength(serializePrompt(nonSystem), "utf8");
+  }
+
+  function assertValidUtf8Strings(messages: readonly ReturnType<typeof prepareBridgeMessages>[number][]): void {
+    for (const message of messages) {
+      const texts = typeof message.content === "string"
+        ? [message.content]
+        : message.content.flatMap((part) => part.type === "text" ? [part.text] : []);
+      for (const text of texts) {
+        assert.ok(!text.includes("\uFFFD"), "must not contain replacement char \\uFFFD");
+        assert.equal(Buffer.from(text, "utf8").toString("utf8"), text, "must not contain lone surrogates");
+      }
+    }
+  }
+
+  interface BudgetCase {
+    name: string;
+    context: Context;
+    reconstruct: boolean;
+    syncedMessageCount?: number;
+    replayToolResultsFrom?: number;
+    maxTextBytes?: number;
+    expectError?: RegExp;
+    verify?: (messages: ReturnType<typeof prepareBridgeMessages>, prompt: string) => void;
+  }
+
+  const largeImage = {
+    type: "image" as const,
+    mimeType: "image/png",
+    data: "A".repeat(400_000),
+  };
+
+  const toolHeavyHistory: Message[] = [
+    { role: "user", content: "Initial goal: audit all modules.", timestamp: 1 },
+    ...Array.from({ length: 50 }, (_, index) => assistantToolBatch(index, 15)).flat(),
+    assistantText("Completed all batches, ready for next step.", 999),
+    { role: "user", content: "Summarize findings now.", timestamp: 1000 },
+  ];
+
+  const proseHeavyHistory: Message[] = [
+    { role: "user", content: "Original project specification: build reliable streaming.", timestamp: 1 },
+    ...Array.from({ length: 45 }, (_, index): Message[] => [
+      { role: "user", content: `Turn ${index} user prose ${"alpha ".repeat(450)}`, timestamp: index * 2 + 2 },
+      assistantText(`Turn ${index} assistant prose ${"omega ".repeat(450)}`, index * 2 + 3),
+    ]).flat(),
+    { role: "user", content: "Final question on latest turn.", timestamp: 500 },
+  ];
+
+  const oversizedHeadHistory: Message[] = [
+    { role: "user", content: `HEAD_ANCHOR_${"H".repeat(150_000)}`, timestamp: 1 },
+    ...Array.from({ length: 20 }, (_, index): Message[] => [
+      assistantText(`Step ${index} detail ${"D".repeat(5_000)}`, index * 2 + 2),
+      { role: "user", content: `Followup ${index} ${"F".repeat(5_000)}`, timestamp: index * 2 + 3 },
+    ]).flat(),
+    assistantText("Latest assistant response before current turn.", 99),
+    { role: "user", content: "Current active prompt", timestamp: 100 },
+  ];
+
+  const multibyteHistory: Message[] = [
+    { role: "user", content: `初始請求🚀🔥🎉${"漢字🙂🚀".repeat(5_000)}`, timestamp: 1 },
+    ...Array.from({ length: 15 }, (_, index): Message[] => [
+      assistantText(`回覆${index}_${"測試🧪資料🌏".repeat(1_200)}`, index * 2 + 2),
+      { role: "user", content: `追問${index}_${"多字節🚀文字✨".repeat(1_200)}`, timestamp: index * 2 + 3 },
+    ]).flat(),
+    assistantText("最新回覆完成✅", 99),
+    { role: "user", content: "請給出最終結論🚀", timestamp: 100 },
+  ];
+
+  const continuation: Message[] = [
+    { role: "user", content: "old task", timestamp: 0 },
+    assistantText("done"),
+    { role: "user", content: "Compare both outputs", timestamp: 3 },
+    {
+      ...metadata, role: "assistant", stopReason: "toolUse", timestamp: 4,
+      content: ["left", "right"].map((id) => ({ type: "toolCall", id, name: "read", arguments: { path: id } })),
+    },
+    { role: "toolResult", toolName: "read", toolCallId: "left", content: [{ type: "text", text: "漢🚀".repeat(30_000) }], isError: false, timestamp: 5 },
+    { role: "toolResult", toolName: "read", toolCallId: "right", content: [{ type: "text", text: "unavailable" }], isError: true, timestamp: 6 },
+  ];
+
+  const cases: BudgetCase[] = [
+    ...[60, 120, Buffer.byteLength("[Tool results omitted]"), 12].map((remaining): BudgetCase => {
+      const current = "u".repeat(DEFAULT_PROMPT_TEXT_BYTE_BUDGET - remaining - 2);
+      return {
+        name: `replay omission takes priority over history with ${remaining} bytes left`,
+        context: { messages: [
+          { role: "user", content: "go", timestamp: 1 },
+          { ...metadata, role: "assistant", stopReason: "toolUse", timestamp: 2, content: [{ type: "toolCall", id: "x", name: "read", arguments: { path: "x" } }] },
+          { role: "toolResult", toolName: "read", toolCallId: "x", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 3 },
+          { role: "user", content: current, timestamp: 4 },
+        ] },
+        reconstruct: true, replayToolResultsFrom: 2,
+        verify(messages, prompt) {
+          assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+          assert.ok(prompt.endsWith(current));
+          assert.equal(prompt.includes("[Tool results omitted]"), remaining >= Buffer.byteLength("[Tool results omitted]"));
+          if (remaining <= 60) assert.ok(!prompt.includes("[User]: go"));
+        },
+      };
+    }),
+    {
+      name: "replay preserves a useful prefix when the full batch of statuses cannot fit",
+      context: { messages: [...assistantToolBatch(0, 20), { role: "user", content: "continue", timestamp: 3 }] },
+      reconstruct: true, replayToolResultsFrom: 1, maxTextBytes: 500,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= 500);
+        assert.ok(prompt.includes("id: call-0-0, status: success"));
+        assert.ok(prompt.includes("> ok"));
+        assert.ok(prompt.includes("[Tool result replay truncated:"));
+        assert.ok(prompt.endsWith("continue"));
+      },
+    },
+    {
+      name: "tiny continuation budget cannot overflow with a history marker",
+      context: { messages: continuation }, reconstruct: true, replayToolResultsFrom: 4, maxTextBytes: 30,
+      verify(_messages, prompt) {
+        assert.equal(prompt, "[Tool results omitted]");
+      },
+    },
+    {
+      name: "exact-fit continuation with short prior history needs no omission marker",
+      context: { messages: continuation }, reconstruct: true,
+      replayToolResultsFrom: 4,
+      maxTextBytes: Buffer.byteLength(serializePrompt(prepareBridgeMessages({ messages: continuation }, true, undefined, [], 4, 250_000))),
+      verify(messages, prompt) {
+        assert.equal(messages[0]?.content, serializeConversation(continuation));
+        assert.ok(!prompt.includes("truncated"));
+      },
+    },
+    {
+      name: "replay below 80% still preserves the active task across a long assistant update",
+      context: { messages: [
+        { role: "user", content: "old".repeat(4000), timestamp: 0 },
+        assistantText("done"), continuation[2]!, assistantText("m".repeat(41_000)), continuation[3]!,
+        { role: "toolResult", toolName: "read", toolCallId: "left", content: [{ type: "text", text: "漢".repeat(40_000) + "END_LEFT" }], isError: false, timestamp: 5 },
+        continuation[5]!,
+      ] },
+      reconstruct: true, replayToolResultsFrom: 5,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        assert.ok(prompt.includes("[User]: Compare both outputs"));
+        assert.ok(prompt.includes('read(path="left")'));
+        assert.ok(prompt.includes("END_LEFT"));
+      },
+    },
+    {
+      name: "near-fit replay keeps the latest task across intervening history and the full result",
+      context: { messages: [
+        ...continuation.slice(0, 3), assistantText("middle".repeat(1_000)), continuation[3]!,
+        { role: "toolResult", toolName: "read", toolCallId: "left", content: [{ type: "text", text: "x".repeat(159_000) + "END_LEFT" }], isError: false, timestamp: 5 },
+        continuation[5]!,
+      ] },
+      reconstruct: true, replayToolResultsFrom: 5,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        assert.ok(prompt.includes("[User]: old task\n\n[Assistant]: done"));
+        assert.ok(prompt.includes("[Earlier conversation omitted: 1 history blocks due to prompt size limit]"));
+        assert.ok(prompt.includes("[User]: Compare both outputs"));
+        assert.ok(prompt.includes('read(path="left")'));
+        assert.ok(prompt.includes("END_LEFT"));
+        assert.ok(!prompt.includes("truncated"));
+      },
+    },
+    {
+      name: "short call summaries leave room for the entire continuation task",
+      context: { messages: [
+        { role: "user", content: "x".repeat(270) + "END_TASK", timestamp: 3 }, ...continuation.slice(3),
+      ] },
+      reconstruct: true, replayToolResultsFrom: 2, maxTextBytes: 2_000,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= 2_000);
+        assert.ok(prompt.includes("END_TASK"));
+        assert.ok(prompt.includes('read(path="right")'));
+        assert.ok(prompt.includes("[Tool result replay truncated:"));
+      },
+    },
+    {
+      name: "continuation preserves consecutive user instructions before an oversized replay",
+      context: { messages: [
+        ...continuation.slice(0, 2),
+        { role: "user", content: "Review only; do not edit", timestamp: 3 },
+        ...continuation.slice(2),
+      ] },
+      reconstruct: true, replayToolResultsFrom: 5,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        assert.ok(prompt.includes("[User]: Review only; do not edit\n\n[User]: Compare both outputs"));
+        assert.ok(prompt.includes('read(path="right") — ERROR: unavailable'));
+        assert.ok(prompt.includes("[Tool result replay truncated:"));
+      },
+    },
+    {
+      name: "continuation preserves folded history and latest calls with a small replay",
+      context: { messages: [
+        continuation[0]!, assistantText("x".repeat(170_000)), assistantText("Retained evidence"),
+        continuation[2]!, ...assistantToolBatch(1, 2),
+      ] },
+      reconstruct: true, replayToolResultsFrom: 5,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        assert.ok(prompt.includes("[Assistant]: Retained evidence"));
+        assert.ok(prompt.includes("[User]: Compare both outputs"));
+        assert.ok(prompt.includes("echo group_1_call_1_"));
+        assert.ok(prompt.endsWith("> ok"));
+      },
+    },
+    {
+      name: "oversized continuation replay keeps the latest task, calls and later failure",
+      context: { messages: continuation }, reconstruct: true, replayToolResultsFrom: 4,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        assert.ok(prompt.includes("[User]: Compare both outputs"));
+        assert.ok(prompt.includes('read(path="left")'));
+        assert.ok(prompt.includes('read(path="right") — ERROR: unavailable'));
+        assert.ok(prompt.includes("> 漢🚀"));
+        assert.ok(prompt.includes("[Tool result replay truncated:"));
+        assert.ok(prompt.includes("id: right, status: error"));
+      },
+    },
+    {
+      name: "under-budget continuation replay leaves the full history intact exactly once",
+      context: { messages: continuation }, reconstruct: true, replayToolResultsFrom: 4, maxTextBytes: 250_000,
+      verify(messages, prompt) {
+        assert.equal(messages.length, 2);
+        assert.equal(messages[0]?.content, serializeConversation(continuation));
+        assert.equal(prompt.split("Compare both outputs").length, 2);
+        assert.ok(prompt.endsWith("> unavailable"));
+        assert.ok(!prompt.includes("truncated"));
+      },
+    },
+    {
+      name: "under-budget conversation stays byte-for-byte identical to serializeConversation",
+      context: {
+        systemPrompt: "System instructions",
+        messages: [
+          { role: "user", content: "first question", timestamp: 1 },
+          ...assistantToolBatch(1, 2),
+          assistantText("first answer", 5),
+          { role: "user", content: "current request", timestamp: 6 },
+        ],
+      },
+      reconstruct: true,
+      verify(messages, prompt) {
+        const expectedHistory = serializeConversation([
+          { role: "user", content: "first question", timestamp: 1 },
+          ...assistantToolBatch(1, 2),
+          assistantText("first answer", 5),
+        ]);
+        assert.equal(messages.length, 3);
+        assert.equal(messages[1]?.content, expectedHistory);
+        assert.ok(!prompt.includes("prompt size limit"));
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+      },
+    },
+    {
+      name: ">200KB tool-heavy history folds oldest tool groups in Stage 1 while keeping recent groups and prose intact",
+      context: { messages: toolHeavyHistory },
+      reconstruct: true,
+      verify(messages, prompt) {
+        assert.ok(Buffer.byteLength(serializeConversation(toolHeavyHistory.slice(0, -1)), "utf8") > 200_000);
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        assert.ok(prompt.includes("[User]: Initial goal: audit all modules."));
+        assert.ok(prompt.includes("[Assistant tool calls omitted: 15 due to prompt size limit]"));
+        assert.ok(!prompt.includes("group_0_call_0"), "oldest tool group must be collapsed");
+        assert.ok(prompt.includes("group_49_call_14"), "newest tool group must remain expanded");
+        assert.ok(prompt.includes("[Assistant]: Completed all batches, ready for next step."));
+        assert.ok(!prompt.includes("[Earlier conversation omitted:"), "Stage 1 alone must fit without Stage 2 dropping");
+        assert.ok(prompt.endsWith("Summarize findings now."));
+      },
+    },
+    {
+      name: ">200KB prose history keeps multiple complete opening exchanges within 20%, then the newest tail",
+      context: { messages: proseHeavyHistory },
+      reconstruct: true,
+      verify(messages, prompt) {
+        assert.ok(Buffer.byteLength(serializeConversation(proseHeavyHistory.slice(0, -1)), "utf8") > 200_000);
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        assert.ok(prompt.includes("[User]: Original project specification: build reliable streaming."));
+        const history = messages[0]?.content;
+        assert.ok(typeof history === "string");
+        const omitted = history.match(/\[Earlier conversation omitted: (\d+) history blocks due to prompt size limit\]/);
+        assert.ok(omitted?.index !== undefined);
+        const opening = history.slice(0, omitted.index).trimEnd();
+        const historyBudget = DEFAULT_PROMPT_TEXT_BYTE_BUDGET - Buffer.byteLength("Final question on latest turn.") - 2;
+        assert.ok(Buffer.byteLength(opening) <= Math.floor(historyBudget * 0.2));
+        assert.ok(opening.includes("Turn 4 assistant prose"), "opening includes multiple complete exchanges");
+        assert.ok(!prompt.includes("Turn 10 user prose"), "middle turns must be omitted");
+        const originalBlocks = serializeConversation(proseHeavyHistory.slice(0, -1)).split("\n\n");
+        const savedBlocks = history.split("\n\n").filter((block) => block !== omitted[0]);
+        assert.equal(Number(omitted[1]), originalBlocks.length - savedBlocks.length);
+        assert.equal(new Set(savedBlocks).size, savedBlocks.length, "opening and tail must not overlap");
+        assert.ok(prompt.includes("Turn 44 assistant prose"), "newest tail turns must remain");
+        assert.ok(prompt.endsWith("Final question on latest turn."));
+      },
+    },
+    {
+      name: "optional opening blocks yield to a complete recent correction under a tight history budget",
+      context: { messages: [
+        { role: "user", content: "start", timestamp: 1 },
+        assistantText("B", 2),
+        assistantText("middle ".repeat(100), 3),
+        assistantText(`RECENT-CORRECTION ${"x".repeat(23)}`, 4),
+        { role: "user", content: "c".repeat(159_853), timestamp: 5 },
+      ] },
+      reconstruct: true,
+      verify(messages) {
+        assert.equal(messages[0]?.content, [
+          "[User]: start",
+          "[Earlier conversation omitted: 2 history blocks due to prompt size limit]",
+          `[Assistant]: RECENT-CORRECTION ${"x".repeat(23)}`,
+        ].join("\n\n"));
+        assert.deepEqual(messages[1]?.content, [{ type: "text", text: "c".repeat(159_853) }]);
+      },
+    },
+    {
+      name: "150KB head [User] anchor is capped to <= 20% of historyBudget in Stage 2",
+      context: { messages: oversizedHeadHistory },
+      reconstruct: true,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= DEFAULT_PROMPT_TEXT_BYTE_BUDGET);
+        const historyBlock = messages[0];
+        assert.ok(historyBlock && typeof historyBlock.content === "string");
+        const omissionIndex = historyBlock.content.indexOf("\n\n[Earlier conversation omitted:");
+        assert.ok(omissionIndex > 0, "expected head block followed by omission marker");
+        const headSlice = historyBlock.content.slice(0, omissionIndex);
+        const currentBytes = Buffer.byteLength("Current active prompt", "utf8");
+        const historyBudget = DEFAULT_PROMPT_TEXT_BYTE_BUDGET - currentBytes - 2;
+        assert.ok(Buffer.byteLength(headSlice, "utf8") <= Math.floor(historyBudget * 0.2));
+        assert.ok(headSlice.startsWith("[User]: HEAD_ANCHOR_"));
+        const truncation = headSlice.match(/\n\n\[History block truncated: (\d+) UTF-8 bytes omitted due to prompt size limit\]$/);
+        assert.ok(truncation?.index !== undefined);
+        const originalHead = serializeConversation(oversizedHeadHistory.slice(0, 1));
+        assert.equal(Number(truncation[1]), Buffer.byteLength(originalHead) - Buffer.byteLength(headSlice.slice(0, truncation.index)));
+        assert.ok(prompt.includes("Latest assistant response before current turn."));
+      },
+    },
+    {
+      name: "CJK and 4-byte emoji UTF-8 slicing never splits surrogate pairs or emits replacement characters",
+      context: { messages: multibyteHistory },
+      reconstruct: true,
+      maxTextBytes: 25_001,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= 25_001);
+        assertValidUtf8Strings(messages);
+        assert.ok(prompt.endsWith("請給出最終結論🚀"));
+      },
+    },
+    {
+      name: "oversized current user text in rebuild mode throws actionable error instead of truncating",
+      context: {
+        messages: [
+          { role: "user", content: "earlier context", timestamp: 1 },
+          assistantText("earlier reply", 2),
+          { role: "user", content: "U".repeat(5_000), timestamp: 3 },
+        ],
+      },
+      reconstruct: true,
+      maxTextBytes: 2_000,
+      expectError: /exceeds the 2000-byte context budget.*Shorten the prompt or move large content into a file/i,
+    },
+    {
+      name: "oversized current user text in incremental mode throws actionable error instead of truncating",
+      context: {
+        messages: [
+          { role: "user", content: "already synced", timestamp: 1 },
+          { role: "user", content: "增量請求🚀".repeat(500), timestamp: 2 },
+        ],
+      },
+      reconstruct: false,
+      syncedMessageCount: 1,
+      maxTextBytes: 1_000,
+      expectError: /exceeds the 1000-byte context budget.*Shorten the prompt or move large content into a file/i,
+    },
+    ...[false, true].map((reconstruct): BudgetCase => ({
+      name: `oversized current user followed by system rejects in ${reconstruct ? "rebuild" : "incremental"} mode`,
+      context: { messages: [
+        { role: "user", content: "U".repeat(1_001), timestamp: 1 },
+        { role: "system", content: "", timestamp: 2 },
+      ] },
+      reconstruct,
+      syncedMessageCount: 0,
+      maxTextBytes: 1_000,
+      expectError: /Current prompt text \(1001 UTF-8 bytes\) exceeds the 1000-byte context budget/,
+    })),
+    {
+      name: "incremental current user text across a system record must fit as a whole",
+      context: { messages: [
+        { role: "user", content: "U".repeat(499), timestamp: 1 },
+        { role: "system", content: "", timestamp: 2 },
+        { role: "user", content: "V".repeat(500), timestamp: 3 },
+      ] },
+      reconstruct: false,
+      syncedMessageCount: 0,
+      maxTextBytes: 1_000,
+      expectError: /Current prompt text \(1001 UTF-8 bytes\) exceeds the 1000-byte context budget/,
+    },
+    ...[
+      { name: "assistant", messages: [assistantText("earlier assistant", 2)] },
+      { name: "tool result", messages: assistantToolBatch(0, 1) },
+    ].map((boundary): BudgetCase => {
+      const current = `CURRENT_${"U".repeat(992)}`;
+      return {
+        name: `incremental ${boundary.name} separates earlier text from an intact current user followed by system`,
+        context: { messages: [
+          { role: "user", content: `EARLIER_${"U".repeat(2_000)}`, timestamp: 0 },
+          ...boundary.messages,
+          { role: "user", content: current, timestamp: 3 },
+          { role: "system", content: "new instructions", timestamp: 4 },
+        ] },
+        reconstruct: false,
+        syncedMessageCount: 0,
+        maxTextBytes: 1_000,
+        verify(messages, prompt) {
+          assert.equal(prompt, current);
+          assert.deepEqual(messages.map((message) => message.role), ["user", "system"]);
+        },
+      };
+    }),
+    {
+      name: "incremental multi-message update truncates/omits earlier unacknowledged updates while keeping trailing user intact",
+      context: {
+        messages: [
+          { role: "user", content: "synced", timestamp: 1 },
+          assistantText(`EARLIER_UNACK_ONE_${"A".repeat(4_000)}`, 2),
+          assistantText(`EARLIER_UNACK_TWO_${"B".repeat(2_000)}`, 3),
+          { role: "user", content: "TRAILING_USER_MUST_STAY_INTACT_🚀", timestamp: 4 },
+        ],
+      },
+      reconstruct: false,
+      syncedMessageCount: 1,
+      maxTextBytes: 1_500,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= 1_500);
+        assertValidUtf8Strings(messages);
+        assert.ok(prompt.endsWith("TRAILING_USER_MUST_STAY_INTACT_🚀"));
+        assert.ok(!prompt.includes("EARLIER_UNACK_ONE_"), "oldest unacknowledged update should be omitted when budget exhausted");
+        assert.ok(prompt.includes("EARLIER_UNACK_TWO_"), "more recent unacknowledged update should be partially retained");
+      },
+    },
+    {
+      name: "image-only or large-image current prompt does not count base64 image data toward text byte budget",
+      context: {
+        messages: [
+          { role: "user", content: "prior turn", timestamp: 1 },
+          assistantText("prior answer", 2),
+          { role: "user", content: [largeImage], timestamp: 3 },
+        ],
+      },
+      reconstruct: true,
+      maxTextBytes: 500,
+      verify(messages) {
+        assert.ok(nonSystemTextBytes(messages) <= 500);
+        const blocks = serializeContent(messages);
+        assert.deepEqual(blocks.at(-1), largeImage);
+      },
+    },
+    {
+      name: "replayToolResults takes priority over history and only truncates when exceeding remaining budget itself",
+      context: {
+        messages: [
+          { role: "user", content: `OLD_HISTORY_${"H".repeat(20_000)}`, timestamp: 1 },
+          {
+            ...metadata,
+            role: "assistant",
+            content: [{ type: "toolCall", id: "replay-1", name: "read", arguments: { path: "data.txt" } }],
+            stopReason: "toolUse",
+            timestamp: 2,
+          },
+          {
+            role: "toolResult",
+            toolCallId: "replay-1",
+            toolName: "read",
+            content: [{ type: "text", text: `REPLAY_PAYLOAD_${"R".repeat(3_000)}_END_REPLAY` }],
+            isError: false,
+            timestamp: 3,
+          },
+          { role: "user", content: "Continue with tool output", timestamp: 4 },
+        ],
+      },
+      reconstruct: true,
+      replayToolResultsFrom: 2,
+      maxTextBytes: 5_000,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= 5_000);
+        assert.ok(prompt.includes("# Completed Pi tool results"));
+        assert.ok(prompt.includes("REPLAY_PAYLOAD_"), "replayToolResults must be preserved ahead of history");
+        assert.ok(prompt.includes("_END_REPLAY"), "replayToolResults fits in remaining budget without truncation");
+        assert.ok(prompt.endsWith("Continue with tool output"));
+      },
+    },
+    {
+      name: "oversized replayToolResults is UTF-8-safely truncated with marker when exceeding remaining budget",
+      context: {
+        messages: [
+          { role: "user", content: "early question", timestamp: 1 },
+          {
+            ...metadata,
+            role: "assistant",
+            content: [{ type: "toolCall", id: "replay-big", name: "read", arguments: { path: "big.txt" } }],
+            stopReason: "toolUse",
+            timestamp: 2,
+          },
+          {
+            role: "toolResult",
+            toolCallId: "replay-big",
+            toolName: "read",
+            content: [{ type: "text", text: `BIG_REPLAY_${"漢字🚀".repeat(2_000)}` }],
+            isError: false,
+            timestamp: 3,
+          },
+          { role: "user", content: "Use big replay", timestamp: 4 },
+        ],
+      },
+      reconstruct: true,
+      replayToolResultsFrom: 2,
+      maxTextBytes: 2_000,
+      verify(messages, prompt) {
+        assert.ok(nonSystemTextBytes(messages) <= 2_000);
+        assertValidUtf8Strings(messages);
+        assert.ok(prompt.includes("# Completed Pi tool results"));
+        assert.ok(prompt.includes("BIG_REPLAY_"));
+        assert.match(prompt, /\[Tool result replay truncated: [1-9]\d* UTF-8 bytes omitted due to prompt size limit\]/);
+        assert.ok(prompt.endsWith("Use big replay"));
+      },
+    },
+  ];
+
+  for (const row of cases) {
+    it(row.name, () => {
+      const snapshot = structuredClone(row.context);
+
+      if (row.expectError) {
+        assert.throws(
+          () => prepareBridgeMessages(
+            row.context,
+            row.reconstruct,
+            row.syncedMessageCount,
+            undefined,
+            row.replayToolResultsFrom,
+            row.maxTextBytes,
+          ),
+          row.expectError,
+        );
+        assert.deepEqual(row.context, snapshot, "context and context.messages must not be mutated on error");
+        return;
+      }
+
+      const messages = prepareBridgeMessages(
+        row.context,
+        row.reconstruct,
+        row.syncedMessageCount,
+        undefined,
+        row.replayToolResultsFrom,
+        row.maxTextBytes,
+      );
+      const prompt = serializePrompt(messages.filter((m) => m.role !== "system"));
+
+      assert.deepEqual(row.context, snapshot, "context and context.messages must not be mutated");
+      assertValidUtf8Strings(messages);
+      row.verify?.(messages, prompt);
     });
   }
 });
