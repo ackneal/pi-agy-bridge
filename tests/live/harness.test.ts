@@ -167,6 +167,9 @@ describe("tool handoff usage", () => {
     { name: "missing snapshot", total: 10, error: /last-call usage/ },
     { name: "snapshot exceeds total", total: 3, last: 4, error: /last-call usage/ },
     { name: "invalid context count", context: NaN, total: 10, last: 4, error: /context usage/ },
+    { name: "negative context count", context: -1, total: 10, last: 4, error: /context usage/ },
+    { name: "only zero context", context: 0, total: 10, last: 4, error: /context usage/ },
+    { name: "initial zero context then positive", context: [0, 42], total: 10, last: 4 },
     { name: "context substituted for assistant", context: 42, total: 10, last: 4, assistant: 42, error: /split/ },
     { name: "context matches last total but not output", context: 4, total: 10, last: 4, output: 2, error: /split/ },
     { name: "earlier calls match total but not output", total: 10, last: 4, earlierOutput: 2, error: /split/ },
@@ -175,9 +178,10 @@ describe("tool handoff usage", () => {
     { name: "no context update", total: 10, last: 4 },
   ]) {
     test(row.name, () => {
+      const contexts = row.context === undefined ? [] : Array.isArray(row.context) ? row.context : [row.context];
       const check = () => verifyHandoffUsage({
         runtimeEvents: [
-          ...(row.context === undefined ? [] : [{ type: "usage" as const, usage: usage(row.context) }]),
+          ...contexts.map((count) => ({ type: "usage" as const, usage: usage(count) })),
           ...(row.total === undefined ? [] : [{ type: "accounting" as const, usage: usage(row.total, row.output),
             ...(row.last === undefined ? {} : { lastCallUsage: usage(row.last, row.output) }) }]),
         ],
