@@ -1,0 +1,34 @@
+name: Bug report
+description: Report behavior that does not work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use a synthetic example. Remove credentials, sign-in URLs, private paths, prompts, and tool data before sharing any output. Do not attach raw debug artifacts.
+  - type: input
+    id: versions
+    attributes:
+      label: Environment
+      description: Include the bridge, Pi, agy, and Node.js versions, your OS, and the model if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest example that still fails.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: Describe what you expected, what happened, and any error message.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostics
+      description: Share relevant lines from /agy-bridge:doctor or a live test summary, if available.

@@ -1,7 +1,9 @@
 import { randomBytes, randomInt, randomUUID } from "node:crypto";
+import { appendFileSync, mkdirSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { inspect } from "node:util";
 import * as acp from "@agentclientprotocol/sdk";
 import type {
   AnyModel,
@@ -55,6 +57,7 @@ import {
   removeIsolatedAppDataDir,
   removeTempWorkspace,
   requireInstalledLivePlugin,
+  resolveLiveLogPath,
   runLiveCleanup,
   verifyHandoffUsage,
   verifySwatches,
@@ -419,16 +422,51 @@ class LiveTurnHarness {
   }
 }
 
+class LiveRunLogger {
+  public readonly path: string | undefined;
+  private readonly geminiHome: string;
+
+  constructor(runId: string, geminiHome: string) {
+    this.geminiHome = geminiHome;
+    this.path = resolveLiveLogPath(runId);
+    if (this.path) {
+      mkdirSync(path.dirname(this.path), { recursive: true, mode: 0o700 });
+    }
+  }
+
+  public log(consoleMessage: string, fileDetail?: unknown, options?: { console?: boolean }): void {
+    const timestamp = new Date().toISOString();
+    const safeMessage = redactSensitiveText(consoleMessage, { geminiHome: this.geminiHome });
+
+    if (options?.console !== false) {
+      process.stdout.write(`[${timestamp}] ${safeMessage}\n`);
+    }
+
+    if (!this.path) return;
+
+    const rawDetail = fileDetail === undefined
+      ? ""
+      : `\n${typeof fileDetail === "string" ? fileDetail : inspect(fileDetail, { depth: 8, breakLength: 120 })}`;
+    const safeEntry = redactSensitiveText(`[${timestamp}] ${consoleMessage}${rawDetail}`, {
+      geminiHome: this.geminiHome,
+    });
+    appendFileSync(this.path, `${safeEntry}\n`, { mode: 0o600 });
+  }
+}
+
 async function runSuite(suiteSignal: AbortSignal): Promise<number> {
   const suiteStart = Date.now();
   const runId = randomBytes(6).toString("hex");
   const appDataDir = createIsolatedAppDataDir(runId);
   const geminiHome = resolveGeminiHome();
+  const log = new LiveRunLogger(runId, geminiHome);
   const harness = new LiveTurnHarness(appDataDir);
   const originalTmpDir = process.env.TMPDIR;
   const tmpRoot = os.tmpdir();
   const workspaceDir = await fs.mkdtemp(path.join(tmpRoot, "pi-agy-bridge-live-ws-"));
   let brokerRoot: Awaited<ReturnType<typeof createLiveBrokerRoot>> | undefined;
+
+  log.log("Live suite started", { runId, workspaceDir, appDataDir, debug: process.env.AGY_BRIDGE_DEBUG });
 
   let detectedVersion = "unavailable";
   let selectedModel: Model<any> = pickLiveModel(undefined, harness.driver.initialModels);
@@ -458,18 +496,26 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
       () => controller.abort(new Error(`Scenario ${id} (${name}) timed out after ${CHECK_TIMEOUT_MS}ms`)),
       CHECK_TIMEOUT_MS,
     );
+    log.log(`Scenario ${id} (${name}) started`);
 
     try {
       const signal = AbortSignal.any([suiteSignal, controller.signal]);
       const detail = await fn(signal);
       signal.throwIfAborted();
+      const durationMs = Date.now() - started;
+      const safeDetail = detail ? redactSensitiveText(detail, { geminiHome }) : undefined;
       results.push({
         id,
         name,
         status: "PASS",
-        durationMs: Date.now() - started,
-        ...(detail ? { detail: redactSensitiveText(detail) } : {}),
+        durationMs,
+        ...(safeDetail ? { detail: safeDetail } : {}),
       });
+      log.log(
+        safeDetail
+          ? `Scenario ${id} (${name}) PASS (${durationMs}ms) — ${safeDetail}`
+          : `Scenario ${id} (${name}) PASS (${durationMs}ms)`,
+      );
     } catch (error) {
       if (suiteSignal.aborted) {
         if (error instanceof LiveCleanupError) throw error;
@@ -481,13 +527,15 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
       if (id === "1") {
         fatalSkipReason = `Scenario 1 did not establish live prerequisites: ${outcome.reason}`;
       }
+      const durationMs = Date.now() - started;
       results.push({
         id,
         name,
         status: outcome.status,
-        durationMs: Date.now() - started,
+        durationMs,
         detail: outcome.reason,
       });
+      log.log(`Scenario ${id} (${name}) ${outcome.status} (${durationMs}ms) — ${outcome.reason}`, error);
     } finally {
       clearTimeout(timer);
     }
@@ -1096,6 +1144,7 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
     });
   } finally {
     try {
+      log.log("Live cleanup started");
       await finishLiveCleanup(
         () => harness.disposalAudit.disposeAll(() => harness.registry.disposeAll()),
         () => runLiveCleanup({
@@ -1105,8 +1154,14 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
         }),
         CANCEL_CLEANUP_TIMEOUT_MS,
       );
+      log.log("Live cleanup completed");
     } catch (error) {
-      results.push(cleanupFailureResult(error));
+      const cleanupFailure = cleanupFailureResult(error);
+      log.log(`Live cleanup FAIL — ${cleanupFailure.detail}`, {
+        error,
+        disposalFailures: harness.disposalAudit.getFailures(),
+      });
+      results.push(cleanupFailure);
     } finally {
       if (originalTmpDir === undefined) delete process.env.TMPDIR;
       else process.env.TMPDIR = originalTmpDir;
@@ -1122,7 +1177,9 @@ async function runSuite(suiteSignal: AbortSignal): Promise<number> {
     durationMs: Date.now() - suiteStart,
     results,
   });
+  log.log("Live suite summary", table, { console: false });
   process.stdout.write(`${table}\n`);
+  if (log.path) process.stdout.write(`Live log: ${redactSensitiveText(log.path, { geminiHome })}\n`);
   return computeExitCode(results);
 }
 

@@ -39,6 +39,7 @@ import {
   removeIsolatedAppDataDir,
   removeTempWorkspace,
   requireInstalledLivePlugin,
+  resolveLiveLogPath,
   runLiveCleanup,
   verifyHandoffUsage,
   verifySwatches,
@@ -97,6 +98,7 @@ test("missing POSIX broker isolation skips all scenarios without launching agy",
   });
 
   assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Scenario 1 \(Discovery & ACP Contract\) started/);
   assert.match(result.stdout, /Live broker isolation requires a POSIX runtime/);
   assert.match(result.stdout, /FAIL=0 INCONCLUSIVE=0 SKIP=7/);
   assert.deepEqual(await fs.readdir(home), []);
@@ -459,8 +461,15 @@ test("live cleanup audit surfaces synthetic failures after the registry detaches
 
   assert.equal(close.mock.callCount(), 1);
   assert.equal(abort.mock.callCount(), 1);
-  assert.throws(() => audit.assertSuccess(session), { message: "Live cleanup failed: ACP process or Pi MCP broker." });
+  assert.throws(() => audit.assertSuccess(session), (error) => {
+    assert.ok(error instanceof LiveCleanupError);
+    assert.equal(error.message, "Live cleanup failed: ACP process or Pi MCP broker.");
+    assert.ok(error.cause instanceof AggregateError);
+    return true;
+  });
   assert.throws(() => audit.assertSuccess(), { message: "Live cleanup failed: ACP process or Pi MCP broker." });
+  assert.equal(audit.getFailures().length, 1);
+  assert.equal(audit.getFailures()[0]?.sessionId, "synthetic");
 });
 
 describe("offload payload evidence", () => {
@@ -935,5 +944,68 @@ describe("summary table and exit code policy", () => {
     assert.ok(!output.includes("secret_abc"));
     assert.ok(!output.includes("/Users/bob"));
     assert.match(output, /ya29\.\[REDACTED\]/);
+  });
+});
+
+describe("resolveLiveLogPath and opt-in live log file", () => {
+  const fixedNow = new Date("2026-12-23T01:02:03.456Z");
+  for (const row of [
+    { name: "unset defaults to no log file", env: {}, expected: undefined },
+    { name: "empty defaults to no log file", env: { AGY_LIVE_LOG: "   " }, expected: undefined },
+    { name: "off disables log file", env: { AGY_LIVE_LOG: "OFF" }, expected: undefined },
+    { name: "0 disables log file", env: { AGY_LIVE_LOG: "0" }, expected: undefined },
+    { name: "false disables log file", env: { AGY_LIVE_LOG: "false" }, expected: undefined },
+    {
+      name: "1 creates timestamped temp log path",
+      env: { AGY_LIVE_LOG: "1" },
+      expected: path.resolve("/tmp/custom", "pi-agy-bridge-live-2026-12-23T01-02-03Z-abc123.log"),
+    },
+    {
+      name: "auto creates timestamped temp log path",
+      env: { AGY_LIVE_LOG: "auto" },
+      expected: path.resolve("/tmp/custom", "pi-agy-bridge-live-2026-12-23T01-02-03Z-abc123.log"),
+    },
+    {
+      name: "explicit path resolves directly",
+      env: { AGY_LIVE_LOG: "/tmp/custom/run.log" },
+      expected: path.resolve("/tmp/custom/run.log"),
+    },
+  ] as const) {
+    test(row.name, () => {
+      assert.equal(resolveLiveLogPath("abc123", row.env, "/tmp/custom", fixedNow), row.expected);
+    });
+  }
+
+  test("opt-in AGY_LIVE_LOG writes redacted diagnostics and redacts stdout log path", async (t) => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), "agy-live-log-optin-"));
+    t.after(() => fs.rm(home, { recursive: true, force: true }));
+    const geminiHome = path.join(home, "gemini");
+    const logFile = path.join(home, "logs", "live.log");
+
+    const result = spawnSync(process.execPath, [
+      "--experimental-transform-types", "--import=data:text/javascript,delete%20process.getuid", liveRunnerPath,
+    ], {
+      env: {
+        ...process.env,
+        HOME: home,
+        GEMINI_HOME: geminiHome,
+        TMPDIR: home,
+        PATH: "",
+        AGY_LIVE_TEST: "1",
+        AGY_LIVE_LOG: logFile,
+      },
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Live log: ~\/logs\/live\.log/);
+    assert.ok(!result.stdout.includes(home));
+
+    const content = await fs.readFile(logFile, "utf8");
+    assert.match(content, /Live suite started/);
+    assert.match(content, /Live suite summary/);
+    assert.ok(!content.includes(home));
+    assert.ok(!content.includes(geminiHome));
   });
 });

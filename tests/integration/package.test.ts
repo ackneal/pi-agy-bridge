@@ -19,6 +19,15 @@ describe("Antigravity CLI MCP package", () => {
     assert.equal(typeof api.default, "function");
   });
 
+  it("uses the same Node runtime requirement as the pinned Pi coding agent", async () => {
+    const manifest = JSON.parse(await readFile(path.join(projectDir, "package.json"), "utf8"));
+    const piEntry = import.meta.resolve("@earendil-works/pi-coding-agent");
+    const pi = JSON.parse(await readFile(new URL("../package.json", piEntry), "utf8"));
+
+    assert.equal(pi.version, manifest.devDependencies[pi.name]);
+    assert.equal(manifest.engines.node, pi.engines.node);
+  });
+
   it("declares the SDK's zod peer as a production dependency with a resolvable v4 import", async () => {
     const manifest = JSON.parse(await readFile(path.join(projectDir, "package.json"), "utf8"));
     const sdkEntry = import.meta.resolve("@agentclientprotocol/sdk");

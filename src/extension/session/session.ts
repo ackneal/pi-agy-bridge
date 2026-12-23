@@ -86,7 +86,7 @@ export function calculateSyncKey(
   return `${systemPrompt}::${sortedTools}::${model}${effortPart}${agentPart}`;
 }
 
-type DisposalFailureObserver = (session: LiveSession) => void;
+type DisposalFailureObserver = (session: LiveSession, error: unknown) => void;
 
 export class LiveSession {
   public readonly id = randomUUID();
@@ -211,14 +211,14 @@ export class LiveSession {
       // Abort listeners can start disposal before registry cleanup reaches us.
       if (previousDisposal) await previousDisposal;
 
-      let failed = false;
+      const errors: unknown[] = [];
       const abortProcess = async () => {
         if (!proc) return;
         debugLog("session", "Disposing session: aborting active process");
         try {
           await proc.abort();
         } catch (err) {
-          failed = true;
+          errors.push(err);
           debugLog("session", "Error aborting active process during reset:", err);
         }
       };
@@ -230,12 +230,15 @@ export class LiveSession {
         try {
           await mcpServer.close();
         } catch (err) {
-          failed = true;
+          errors.push(err);
           debugLog("session", "Error closing Pi MCP server during reset:", err);
         }
       }
       if (!stopBeforeClosingBroker) await abortProcess();
-      if (failed) this.onDisposalFailure?.(this);
+      if (errors.length > 0) {
+        const failure = errors.length === 1 ? errors[0] : new AggregateError(errors, "Session disposal failed");
+        this.onDisposalFailure?.(this, failure);
+      }
     })();
     this.disposal = disposal;
 

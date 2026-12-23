@@ -115,7 +115,11 @@ describe("LiveSession", () => {
   ]) {
     it(`reports observed teardown failures after both resources settle: ${JSON.stringify(row)}`, async () => {
       const lifecycle: string[] = [];
-      const registry = new LiveSessionRegistry((session) => { lifecycle.push(`failure:${session.piSessionId}`); });
+      const observedErrors: unknown[] = [];
+      const registry = new LiveSessionRegistry((session, error) => {
+        lifecycle.push(`failure:${session.piSessionId}`);
+        observedErrors.push(error);
+      });
       const session = registry.getOrCreate("observed");
       const mock = createRuntime(async () => {
         lifecycle.push("process");
@@ -131,6 +135,14 @@ describe("LiveSession", () => {
       await registry.disposeAll();
 
       assert.deepEqual(lifecycle, row.observed ? ["broker", "process", "failure:observed"] : ["broker", "process"]);
+      assert.equal(observedErrors.length, row.observed ? 1 : 0);
+      if (row.failProcess && row.failBroker) {
+        assert.ok(observedErrors[0] instanceof AggregateError);
+      } else if (row.failProcess) {
+        assert.match((observedErrors[0] as Error).message, /abort failure/);
+      } else if (row.failBroker) {
+        assert.match((observedErrors[0] as Error).message, /broker close failure/);
+      }
       assert.equal(registry.get(session.piSessionId), undefined);
     });
   }

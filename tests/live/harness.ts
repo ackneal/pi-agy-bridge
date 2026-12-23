@@ -45,6 +45,30 @@ export function isLiveTestOptedIn(env: NodeJS.ProcessEnv = process.env): boolean
   return env.AGY_LIVE_TEST === "1";
 }
 
+export function resolveLiveLogPath(
+  runId: string,
+  env: NodeJS.ProcessEnv = process.env,
+  tmpDir: string = os.tmpdir(),
+  now: Date = new Date(),
+): string | undefined {
+  const configured = env.AGY_LIVE_LOG?.trim();
+  if (!configured) return undefined;
+
+  const normalized = configured.toLowerCase();
+  if (normalized === "0" || normalized === "false" || normalized === "off") return undefined;
+
+  if (normalized === "1" || normalized === "true" || normalized === "auto") {
+    const sanitized = runId.trim();
+    if (!/^[A-Za-z0-9_-]+$/.test(sanitized)) {
+      throw new Error(`Invalid live test run ID: ${JSON.stringify(runId)}`);
+    }
+    const stamp = now.toISOString().replaceAll(":", "-").replace(/\.\d+Z$/, "Z");
+    return path.join(path.resolve(tmpDir), `pi-agy-bridge-live-${stamp}-${sanitized}.log`);
+  }
+
+  return path.resolve(configured);
+}
+
 export function createIsolatedAppDataDir(runId: string = randomBytes(6).toString("hex")): string {
   const sanitized = runId.trim();
   if (!/^[A-Za-z0-9_-]+$/.test(sanitized)) {
@@ -238,7 +262,7 @@ export function verifySwatches(
 }
 
 export class LiveDisposalAudit {
-  private readonly failures = new Set<LiveSession>();
+  private readonly failures = new Map<LiveSession, unknown[]>();
   private readonly disposers = new Set<() => Promise<void>>();
 
   trackCleanup(fn: () => Promise<void>): void {
@@ -258,7 +282,7 @@ export class LiveDisposalAudit {
     } catch (error) {
       if (!(error instanceof PreparationCleanupError)) throw error;
 
-      this.recordFailure(session);
+      this.recordFailure(session, error);
       throw new LiveCleanupError("Live cleanup failed: ACP preparation.", { cause: error });
     }
   }
@@ -273,13 +297,31 @@ export class LiveDisposalAudit {
     }
   }
 
-  recordFailure = (session: LiveSession): void => {
-    this.failures.add(session);
+  recordFailure = (session: LiveSession, error?: unknown): void => {
+    const list = this.failures.get(session) ?? [];
+    if (error !== undefined) list.push(error);
+    this.failures.set(session, list);
   };
+
+  getFailures(): readonly { sessionId: string; errors: readonly unknown[] }[] {
+    return [...this.failures.entries()].map(([session, errors]) => ({
+      sessionId: session.piSessionId,
+      errors: [...errors],
+    }));
+  }
 
   assertSuccess(session?: LiveSession): void {
     if (session ? this.failures.has(session) : this.failures.size > 0) {
-      throw new LiveCleanupError("Live cleanup failed: ACP process or Pi MCP broker.");
+      const causes = session ? (this.failures.get(session) ?? []) : [...this.failures.values()].flat();
+      const cause = causes.length === 1
+        ? causes[0]
+        : causes.length > 1
+          ? new AggregateError(causes, "Session disposal failed")
+          : undefined;
+      throw new LiveCleanupError(
+        "Live cleanup failed: ACP process or Pi MCP broker.",
+        cause !== undefined ? { cause } : undefined,
+      );
     }
   }
 }
