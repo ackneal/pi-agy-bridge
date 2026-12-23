@@ -47,7 +47,7 @@ export function resolveModelAndEffort(
   return { baseModel, effort };
 }
 
-class PreparationCleanupError extends AggregateError {}
+export class PreparationCleanupError extends AggregateError {}
 
 export async function prepareRuntime(
   model: Model<any>,
@@ -151,12 +151,13 @@ export async function prepareRuntime(
   const startRuntime = async (conversationId?: string) => {
     const mcpServer = new BridgeIPC(tools, liveSession.id, liveSession.resources);
     let connection: Connection | null = null;
-    let proc: RuntimeSession | undefined;
 
+    // A second close can succeed after a failed first attempt detached the broker.
+    let closing: Promise<void> | undefined;
+    const closeBroker = () => closing ??= mcpServer.close();
     const abortStartup = () => {
-      void mcpServer.close().catch((err) => debugLog("session", "Error closing cancelled MCP startup:", err));
-      void proc?.abort().catch((err) => debugLog("session", "Error aborting cancelled runtime:", err));
-      void connection?.dispose().catch((err) => debugLog("session", "Error aborting cancelled connection:", err));
+      // There is no prompt to cancel yet. A session/cancel notification would race disposal.
+      void Promise.allSettled([closeBroker(), connection?.dispose()]);
     };
     options?.signal?.addEventListener("abort", abortStartup, { once: true });
 
@@ -189,7 +190,7 @@ export async function prepareRuntime(
         environment,
       });
 
-      proc = new RuntimeSession(
+      const proc = new RuntimeSession(
         connection,
         {
           cwd,
@@ -217,13 +218,8 @@ export async function prepareRuntime(
       return { proc, mcpServer, modelId: model.id };
     } catch (error) {
       const failures: unknown[] = [];
-      try { await mcpServer.close(); } catch (cleanupError) { failures.push(cleanupError); }
-      try {
-        if (proc) await proc.abort();
-        else if (connection) await connection.dispose();
-      } catch (cleanupError) {
-        failures.push(cleanupError);
-      }
+      try { await closeBroker(); } catch (cleanupError) { failures.push(cleanupError); }
+      try { await connection?.dispose(); } catch (cleanupError) { failures.push(cleanupError); }
       if (failures.length > 0) {
         throw new PreparationCleanupError([error, ...failures], "Antigravity ACP preparation and cleanup failed");
       }
@@ -237,8 +233,8 @@ export async function prepareRuntime(
     try {
       return { ...await startRuntime(decision.conversationId), reconstructContext: false };
     } catch (error) {
-      checkPreparation();
       if (error instanceof PreparationCleanupError) throw error;
+      checkPreparation();
       debugLog("session", "Conversation resume failed before input delivery; rebuilding once", {
         conversationId: decision.conversationId,
         error: error instanceof Error ? error.message : String(error),

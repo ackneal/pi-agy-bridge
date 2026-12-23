@@ -107,6 +107,34 @@ describe("LiveSession", () => {
     });
   }
 
+  for (const row of [
+    { failProcess: true, failBroker: false, observed: true },
+    { failProcess: false, failBroker: true, observed: true },
+    { failProcess: true, failBroker: true, observed: true },
+    { failProcess: false, failBroker: false, observed: false },
+  ]) {
+    it(`reports observed teardown failures after both resources settle: ${JSON.stringify(row)}`, async () => {
+      const lifecycle: string[] = [];
+      const registry = new LiveSessionRegistry((session) => { lifecycle.push(`failure:${session.piSessionId}`); });
+      const session = registry.getOrCreate("observed");
+      const mock = createRuntime(async () => {
+        lifecycle.push("process");
+        if (row.failProcess) throw new Error("abort failure");
+      });
+      const broker = { close: async () => {
+        lifecycle.push("broker");
+        if (row.failBroker) throw new Error("broker close failure");
+      } } as unknown as AgyMcpServer;
+      session.setSession(mock.runtime, "key", broker, "conversation");
+
+      await registry.remove(session.piSessionId);
+      await registry.disposeAll();
+
+      assert.deepEqual(lifecycle, row.observed ? ["broker", "process", "failure:observed"] : ["broker", "process"]);
+      assert.equal(registry.get(session.piSessionId), undefined);
+    });
+  }
+
   for (const cleanup of ["dispose", "disposeAll", "remove"] as const) {
     it(`awaits in-flight cleanup through ${cleanup}`, async () => {
       const registry = new LiveSessionRegistry();
