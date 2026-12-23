@@ -14,6 +14,7 @@ export interface ConnectionOptions {
   requestTimeoutMs?: number;
   allowInteractiveAuthentication?: boolean;
   onUpdate?: (notification: acp.SessionNotification) => void | Promise<void>;
+  onPermission?: (request: acp.RequestPermissionRequest) => acp.RequestPermissionResponse | Promise<acp.RequestPermissionResponse>;
   onClose?: (error: unknown) => void;
 }
 
@@ -27,6 +28,7 @@ export class Connection {
   private termination: Promise<void> = Promise.resolve();
   private hostExitHandler: (() => void) | undefined;
   private readonly updateHandlers = new Set<(notification: acp.SessionNotification) => void | Promise<void>>();
+  private readonly permissionHandlers = new Set<(request: acp.RequestPermissionRequest) => acp.RequestPermissionResponse | Promise<acp.RequestPermissionResponse>>();
   private readonly closeHandlers = new Set<(error: unknown) => void>();
   private readonly shutdown = new AbortController();
   private readonly options: ConnectionOptions;
@@ -47,6 +49,13 @@ export class Connection {
 
     this.updateHandlers.add(handler);
     return () => { this.updateHandlers.delete(handler); };
+  }
+
+  onPermissionRequest(handler: (request: acp.RequestPermissionRequest) => acp.RequestPermissionResponse | Promise<acp.RequestPermissionResponse>): () => void {
+    if (this.stopped) return () => {};
+
+    this.permissionHandlers.add(handler);
+    return () => { this.permissionHandlers.delete(handler); };
   }
 
   onClose(handler: (error: unknown) => void): () => void {
@@ -70,7 +79,7 @@ export class Connection {
 
     let env: NodeJS.ProcessEnv = { ...process.env, ...this.options.environment };
     if (!this.options.allowInteractiveAuthentication) {
-      const blocker = fileURLToPath(new URL("../acp/noninteractive-browser.js", import.meta.url));
+      const blocker = fileURLToPath(new URL("../noninteractive-browser.js", import.meta.url));
       accessSync(blocker, constants.R_OK);
       env = { ...env, BROWSER: `${JSON.stringify(process.execPath)} ${JSON.stringify(blocker)} %s` };
     }
@@ -119,6 +128,7 @@ export class Connection {
       });
     }
 
+    const hasPermissionSupport = () => Boolean(this.options.onPermission || this.permissionHandlers.size > 0);
     this.sdk = acp.client({ name: "pi-agy-bridge" })
       .onNotification(acp.methods.client.session.update, async ({ params }) => {
         if (this.stopped) return;
@@ -129,6 +139,14 @@ export class Connection {
           if (this.stopped) return;
           if (this.updateHandlers.has(handler)) await handler(params);
         }
+      })
+      .onRequest(acp.methods.client.session.requestPermission, ({ params }) => {
+        if (this.stopped || !hasPermissionSupport()) {
+          throw new acp.RequestError(-32601, "Method not found");
+        }
+        if (this.options.onPermission) return this.options.onPermission(params);
+        const [handler] = this.permissionHandlers;
+        return handler ? handler(params) : { outcome: { outcome: "cancelled" } };
       })
       .connect(acp.ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>));
 
@@ -201,6 +219,7 @@ export class Connection {
     const closeHandlers = [...this.closeHandlers];
     this.closeHandlers.clear();
     this.updateHandlers.clear();
+    this.permissionHandlers.clear();
     this.shutdown.abort(error);
 
     const pid = this.child?.pid;

@@ -4,7 +4,7 @@ import type { AssistantMessageEvent, ToolCall } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, isContextOverflow } from "@earendil-works/pi-ai";
 import { calculateContextTokens, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { RuntimeEvent } from "../drivers/types.ts";
-import { EventProcessor } from "../drivers/acp/events.ts";
+import { EventProcessor } from "../drivers/cli/events.ts";
 import { PiEventWriter } from "./events.ts";
 
 const tool: ToolCall = { type: "toolCall", id: "call-1", name: "read", arguments: { path: "file" } };
@@ -161,7 +161,7 @@ for (const row of thinkingCases) {
 }
 
 const accountingUsage = {
-  inputTokens: 848726, outputTokens: 7989, cachedReadTokens: 697052,
+  inputTokens: 151674, outputTokens: 7989, cachedReadTokens: 697052,
   thoughtTokens: 4474, totalTokens: 856715,
 };
 
@@ -170,11 +170,11 @@ for (const row of [
   { name: "zero context retains billable accounting", used: [56962, 0], raw: accountingUsage, input: 151674, output: 7989, cacheRead: 697052, context: 0 },
   { name: "missing context retains billable accounting", used: [], raw: accountingUsage, input: 151674, output: 7989, cacheRead: 697052, context: 0 },
   { name: "real cumulative usage above 1M does not overflow context", used: [164101], raw: {
-    inputTokens: 1376305, cachedReadTokens: 1267257, outputTokens: 15092,
+    inputTokens: 109048, cachedReadTokens: 1267257, outputTokens: 15092,
     thoughtTokens: 7137, totalTokens: 1391397,
   }, input: 109048, output: 15092, cacheRead: 1267257, context: 164101 },
   { name: "separately reported thoughts count once in accounting output", used: [123], raw: {
-    inputTokens: 848726, outputTokens: 7989, cachedReadTokens: 697052,
+    inputTokens: 151674, outputTokens: 7989, cachedReadTokens: 697052,
     thoughtTokens: 4474, totalTokens: 861189,
   }, input: 151674, output: 12463, cacheRead: 697052, context: 123 },
 ]) {

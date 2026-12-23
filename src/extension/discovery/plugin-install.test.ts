@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { DEFAULT_AGY_PLUGIN_DIR, ensureAgyPluginInstalled } from "./plugin-install.ts";
+import { comparePluginAssets, DEFAULT_AGY_PLUGIN_DIR, ensureAgyPluginInstalled } from "./plugin-install.ts";
 
 async function readTree(root: string): Promise<Map<string, Buffer>> {
   const files = new Map<string, Buffer>();
@@ -38,10 +38,13 @@ async function assertPluginAssetsEqual(actual: string, source: string): Promise<
     assert.equal(actualPrompt, sourcePrompt, `agents/${agent} must match source`);
   }
 
-  const actualConfig = JSON.parse(await fs.readFile(path.join(actual, "mcp_config.json"), "utf8"));
-  assert.equal(actualConfig.mcpServers["pi"].command, "sh");
-  const sourceConfig = JSON.parse(await fs.readFile(path.join(source, "mcp_config.json"), "utf8"));
-  assert.deepEqual(actualConfig, sourceConfig);
+  for (const hook of ["gate-tools.js", "restrict-read-file.js"]) {
+    const actualHook = await fs.readFile(path.join(actual, "hooks", hook), "utf8");
+    const sourceHook = await fs.readFile(path.join(source, "hooks", hook), "utf8");
+    assert.equal(actualHook, sourceHook, `hooks/${hook} must match source`);
+  }
+
+  await assert.rejects(fs.access(path.join(actual, "mcp_config.json")), { code: "ENOENT" });
 }
 
 async function withTemporaryHome(callback: (home: string) => Promise<void>): Promise<void> {
@@ -135,6 +138,20 @@ for (const failureStage of ["backup", "replacement", "restoration"] as const) {
   });
 }
 
+for (const asset of ["agents/pi-standalone.md", "hooks/gate-tools.js", "hooks.json"]) {
+  test(`same-version plugin repairs edited ${asset} without invoking the CLI`, async () => {
+    await withTemporaryHome(async (home) => {
+      const target = path.join(home, ".gemini", "config", "plugins", "pi-agy-bridge");
+      await fs.cp(DEFAULT_AGY_PLUGIN_DIR, target, { recursive: true });
+      await fs.writeFile(path.join(target, asset), "edited");
+
+      await ensureAgyPluginInstalled(path.join(home, "missing-agy"));
+
+      assert.deepEqual(await readTree(target), await readTree(DEFAULT_AGY_PLUGIN_DIR));
+    });
+  });
+}
+
 test("same-version plugin missing the required ACP agent synchronizes once without invoking the CLI", async (t) => {
   await withTemporaryHome(async (home) => {
     const target = path.join(home, ".gemini", "config", "plugins", "pi-agy-bridge");
@@ -155,12 +172,14 @@ test("same-version plugin missing the required ACP agent synchronizes once witho
   });
 });
 
-test("same-version ensures are a true no-op and never rewrite the static tree", async () => {
+test("same-version ensures are a true no-op and never rewrite the static tree, while stale mcp_config.json triggers one cleanup sync", async () => {
   await withTemporaryHome(async (home) => {
     const { executable, calls } = await writeFakeAgy(home);
     const target = path.join(home, ".gemini", "config", "plugins", "pi-agy-bridge");
     await ensureAgyPluginInstalled(executable, DEFAULT_AGY_PLUGIN_DIR);
-    await fs.writeFile(path.join(target, "mcp_config.json"), "custom config");
+    assert.equal(await comparePluginAssets(DEFAULT_AGY_PLUGIN_DIR, target), "exact");
+    await fs.writeFile(path.join(target, "hooks", "marker.txt"), "keep-marker");
+    assert.equal(await comparePluginAssets(DEFAULT_AGY_PLUGIN_DIR, target), "extra");
     const beforeFiles = await readTree(target);
     const beforeMetadata = await readFileMetadata(target);
 
@@ -169,6 +188,12 @@ test("same-version ensures are a true no-op and never rewrite the static tree", 
 
     assert.deepEqual([...await readTree(target)], [...beforeFiles]);
     assert.deepEqual(await readFileMetadata(target), beforeMetadata);
+    await assertSingleInstallCall(calls, DEFAULT_AGY_PLUGIN_DIR);
+
+    // Planting a legacy mcp_config.json on the same version repairs the plugin once without invoking agy
+    await fs.writeFile(path.join(target, "mcp_config.json"), "{}");
+    await ensureAgyPluginInstalled(path.join(home, "missing-agy"), DEFAULT_AGY_PLUGIN_DIR);
+    await assertPluginAssetsEqual(target, DEFAULT_AGY_PLUGIN_DIR);
     await assertSingleInstallCall(calls, DEFAULT_AGY_PLUGIN_DIR);
   });
 });
@@ -276,16 +301,10 @@ for (const scenario of [
   });
 }
 
-test("CLI environment preserves recovery, hook runtime, and shared MCP launch values", async () => {
-  const { buildCliProcessEnvironment, resolveMcpEntrypoint } = await import("./plugin-install.ts");
-  const { nodePath, entrypointPath } = resolveMcpEntrypoint();
-  for (const endpoint of ["unix:///tmp/bridge.sock?session=test", "unix:///tmp/space and 'quotes'.sock?session=a%20b"]) {
-    assert.deepEqual(buildCliProcessEnvironment(endpoint), {
-      PI_AGY_BRIDGE_RECOVERY: "1",
-      PI_AGY_BRIDGE_MCP_RUNTIME: nodePath,
-      PI_AGY_BRIDGE_HOOK_RUNTIME: process.execPath,
-      PI_AGY_BRIDGE_MCP_ENTRYPOINT: entrypointPath,
-      PI_AGY_BRIDGE_MCP_ENDPOINT: endpoint,
-    });
-  }
+test("CLI environment preserves recovery and hook runtime values", async () => {
+  const { buildCliProcessEnvironment } = await import("./plugin-install.ts");
+  assert.deepEqual(buildCliProcessEnvironment(), {
+    PI_AGY_BRIDGE_RECOVERY: "1",
+    PI_AGY_BRIDGE_HOOK_RUNTIME: process.execPath,
+  });
 });

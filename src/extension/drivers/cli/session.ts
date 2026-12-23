@@ -4,11 +4,13 @@ import { Connection } from "./connection.ts";
 import { RuntimeSession, type CliReasoningEffort } from "./runtime.ts";
 import { composeSystemPrompt, composeBaseSystemPrompt, fingerprintSystemPrompt } from "./instructions.ts";
 import { BridgeIPC } from "../../bridge/ipc.ts";
+import { createMcpLaunchDescriptor } from "../../bridge/mcp-launch.ts";
 import { calculateSyncKey, type LiveSession } from "../../session/session.ts";
 import type { RuntimeSessionDecision, RuntimeSessionStore, RuntimeSessionSync } from "../../session/state.ts";
 import { DEFAULT_AGY_PLUGIN_DIR, buildCliProcessEnvironment } from "../../discovery/plugin-install.ts";
 import { validateAgyVersion } from "../../runtime/version.ts";
 import { debugLog } from "../../shared/debug.ts";
+import { AGY_APP_DATA_DIR } from "../cwd.ts";
 import type { BridgeMessage, PreparedDriverSession } from "../types.ts";
 
 const SUPPORTED_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const satisfies readonly CliReasoningEffort[];
@@ -59,6 +61,7 @@ export async function prepareRuntime(
     sync: Pick<RuntimeSessionSync, "decide">;
     sessionVersion: string;
     executable?: string | undefined;
+    appDataDir?: string | undefined;
     installPlugin: (pluginDir: string) => Promise<void>;
   },
   liveSession: LiveSession,
@@ -76,6 +79,7 @@ export async function prepareRuntime(
 
   const { baseModel, effort } = selection;
   const agentName = standalone ? "pi-standalone" : "pi-bridge";
+  const appDataDir = dependencies.appDataDir ?? AGY_APP_DATA_DIR;
   cwd = path.resolve(cwd);
 
   const systemPrompt = standalone
@@ -90,14 +94,6 @@ export async function prepareRuntime(
     parameters: tool.parameters,
   }));
   const syncKey = calculateSyncKey(context.systemPrompt ?? "", toolSyncValues, baseModel, effort ?? "", agentName);
-  let versionValidated = false;
-  if (liveSession.driverId !== undefined && liveSession.driverId !== "cli") {
-    await validateAgyVersion(dependencies.executable);
-    versionValidated = true;
-    checkPreparation();
-    await liveSession.dispose({ preparationId });
-    checkPreparation();
-  }
 
   const latestAssistant = [...context.messages].reverse().find((message) => message.role === "assistant");
   const expectedConversationId = latestAssistant?.role === "assistant" ? latestAssistant.responseId : undefined;
@@ -141,10 +137,8 @@ export async function prepareRuntime(
   }
 
   debugLog("register", "Starting a replacement Antigravity ACP process");
-  if (!versionValidated) {
-    await validateAgyVersion(dependencies.executable);
-    checkPreparation();
-  }
+  await validateAgyVersion(dependencies.executable);
+  checkPreparation();
 
   await liveSession.dispose({
     preserveConversation: decision.action === "resume",
@@ -181,10 +175,12 @@ export async function prepareRuntime(
         "acp",
         "--stdio",
         "--process-per-session",
+        "--app-data-dir",
+        appDataDir,
         "--agent",
         agentName,
       ];
-      const environment = standalone ? {} : buildCliProcessEnvironment(mcpServer.bridgeUri);
+      const environment = standalone ? {} : buildCliProcessEnvironment();
 
       connection = new Connection({
         executable,
@@ -202,6 +198,8 @@ export async function prepareRuntime(
           sessionId: conversationId,
           systemPrompt,
           standalone,
+          appDataDir,
+          ...(standalone ? {} : { mcp: createMcpLaunchDescriptor(mcpServer.bridgeUri) }),
         },
         new Set(tools.map((tool) => tool.name)),
         compatibilityKey,

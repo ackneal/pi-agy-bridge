@@ -607,7 +607,7 @@ describe("Session compatibility metadata and key synchronization", () => {
       }, messages, row.requested ? "acp:v1" : "cli:v1") : undefined;
       if (row.live) {
         const process: DriverSession = {
-          driver: row.requested ? "acp" : "cli", isRunning: true,
+          driver: "cli", isRunning: true,
           ...(row.requested && !("missingLiveKey" in row && row.missingLiveKey) ? { compatibilityKey: original } : {}),
           onRuntimeEvent: () => () => {}, serializeContextUpdate: () => "",
           submit: async () => {}, abort: async () => {},

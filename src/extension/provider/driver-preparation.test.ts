@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -8,10 +8,10 @@ import type { Context, Model, Tool } from "@earendil-works/pi-ai";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { BridgeIPC } from "../bridge/ipc.ts";
 import { CapabilityGateway } from "../bridge/capabilities.ts";
-import { Connection as AcpConnection } from "../drivers/acp/connection.ts";
-import { Driver as AcpDriver } from "../drivers/acp/driver.ts";
-import { useExecutable } from "../drivers/acp/executable-fixture.ts";
-import { RuntimeSession as AcpRuntimeSession } from "../drivers/acp/runtime.ts";
+import { Connection as CliConnection } from "../drivers/cli/connection.ts";
+import { Driver as CliDriver } from "../drivers/cli/driver.ts";
+import { RuntimeSession as CliRuntimeSession } from "../drivers/cli/runtime.ts";
+import { AGY_APP_DATA_DIR } from "../drivers/cwd.ts";
 import { SessionMode, type BridgeMessage, type ContentPart, type PrepareDriverInput } from "../drivers/types.ts";
 import { LiveSession } from "../session/session.ts";
 import { Bridge, streamProvider } from "./provider.ts";
@@ -22,7 +22,6 @@ const model: Model<"agy"> = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 };
 const tools: Tool[] = [{ name: "read", description: "Read a file", parameters: { type: "object", properties: {} } }];
-const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const nativeImage = { type: "image" as const, data: "bmF0aXZl", mimeType: "image/png" };
 const modes = [SessionMode.Conversation, SessionMode.Standalone];
 
@@ -35,9 +34,12 @@ async function preparationFixture(t: TestContext, onPrompt?: () => Promise<void>
     else process.env.GEMINI_HOME = previousHome;
     await rm(directory, { recursive: true, force: true });
   });
-  useExecutable(t, process.execPath);
+  const agyExecutable = path.join(directory, "agy");
+  await writeFile(agyExecutable, "#!/bin/sh\necho '1.5.32'\n", { mode: 0o755 });
 
-  const driver = new AcpDriver();
+  const driver = new CliDriver();
+  t.mock.method(driver, "detectExecutable", () => agyExecutable);
+  t.mock.method(driver, "installPlugin", async () => {});
   const bridge = new Bridge({ getActiveTools: () => ["read"], getAllTools: () => tools } as unknown as ExtensionAPI, driver);
   t.after(() => bridge.liveSessions.disposeAll());
   const starts = t.mock.method(BridgeIPC.prototype, "start", async () => {});
@@ -46,30 +48,28 @@ async function preparationFixture(t: TestContext, onPrompt?: () => Promise<void>
   const get = t.mock.method(bridge.runtimeSessionStore, "get");
   const set = t.mock.method(bridge.runtimeSessionStore, "set");
   const invalidate = t.mock.method(bridge.runtimeSessionStore, "delete");
-  const payloads: (string | acp.ContentBlock[])[] = [];
+  const payloads: acp.ContentBlock[][] = [];
   const metadata: (acp.NewSessionRequest | acp.LoadSessionRequest)[] = [];
   const order: string[] = [];
 
-  const settings: Record<string, string> = { mode: "default", model: model.id };
+  const settings: Record<string, string> = { model: model.id };
   const configuration = (): acp.SessionConfigOption[] => Object.entries(settings).map(([key, value]) => ({
     id: key, name: key, type: "select", currentValue: value, options: [{ name: value, value }],
   }));
-  t.mock.getter(AcpConnection.prototype, "isRunning", () => true);
-  t.mock.method(AcpConnection.prototype, "start", async (): Promise<acp.InitializeResponse> => ({
+  t.mock.getter(CliConnection.prototype, "isRunning", () => true);
+  t.mock.method(CliConnection.prototype, "start", async (): Promise<acp.InitializeResponse> => ({
     protocolVersion: acp.PROTOCOL_VERSION,
     agentCapabilities: { loadSession: true, _meta: { antigravity: { systemPrompt: { append: true } } } },
   }));
-  const disposals = t.mock.method(AcpConnection.prototype, "dispose", async () => {});
-  t.mock.method(AcpConnection.prototype, "notify", async () => {});
-  t.mock.method(AcpConnection.prototype, "request", async <M extends acp.AgentRequestMethod>(
-    method: M, params: acp.AgentRequestParamsByMethod[M],
-  ): Promise<acp.AgentRequestResponsesByMethod[M]> => {
+  const disposals = t.mock.method(CliConnection.prototype, "dispose", async () => {});
+  t.mock.method(CliConnection.prototype, "notify", async () => {});
+  t.mock.method(CliConnection.prototype, "request", async (method: string, params: unknown) => {
     let response: unknown;
     if (method === acp.methods.agent.session.new || method === acp.methods.agent.session.load) {
       metadata.push(params as acp.NewSessionRequest | acp.LoadSessionRequest);
       order.push(method === acp.methods.agent.session.new ? "new" : "load");
       response = { sessionId: "native-session", configOptions: configuration() };
-    } else if (method === acp.methods.agent.session.setConfigOption) {
+    } else if (method === acp.methods.agent.session.setConfigOption || method === "session/setConfigOption") {
       const option = params as acp.SetSessionConfigOptionRequest;
       settings[option.configId] = String(option.value);
       response = { configOptions: configuration() };
@@ -81,30 +81,27 @@ async function preparationFixture(t: TestContext, onPrompt?: () => Promise<void>
     } else {
       throw new Error(`Unexpected native request: ${method}`);
     }
-    return response as acp.AgentRequestResponsesByMethod[M];
+    return response;
   });
 
   return { directory, bridge, driver, starts, closes, get, set, invalidate, payloads, metadata, order, disposals };
 }
 
 for (const mode of modes) {
-  test(`Provider -> actual acp.prepareSession: ${mode}`, { timeout: 5000 }, async (t) => {
+  test(`Provider -> actual cli.prepareSession: ${mode}`, { timeout: 5000 }, async (t) => {
     const fixture = await preparationFixture(t);
     const { directory, bridge, payloads, metadata, order } = fixture;
     const standalone = mode === SessionMode.Standalone;
     const sessionId = standalone ? "summary-routing-id" : bridge.piContextAdapter.bind(SessionManager.inMemory(directory));
-    const imagePath = path.join(directory, "image.png");
-    await writeFile(imagePath, Buffer.from(png, "base64"));
     const context: Context = { tools, messages: [
       { role: "system", content: "RESOLVED_RULE", timestamp: 0 },
       { role: "user", content: [{ type: "text", text: "before native" }, nativeImage,
-        { type: "text", text: `between ${imagePath} after path` }], timestamp: 1 },
+        { type: "text", text: "after native" }], timestamp: 1 },
     ] };
 
     const result = await streamProvider(model, context, {
       sessionId, ...(standalone ? { cacheRetention: "none" } : {}),
     }, bridge).result();
-    // Provider emits completion before standalone disposal finishes.
     await new Promise<void>((resolve) => setImmediate(resolve));
 
     assert.equal(result.stopReason, "stop", result.errorMessage ?? "native completion");
@@ -112,18 +109,21 @@ for (const mode of modes) {
     assert.equal(payloads.length, 1);
     assert.equal(fixture.starts.mock.callCount(), standalone ? 0 : 1);
     assert.equal(metadata.length, 1);
-    const meta = metadata[0]!._meta?.antigravity as { enabledTools: unknown; systemPrompt: { append: string } };
-    assert.deepEqual(meta.enabledTools, [], "native tools are disabled in both modes");
+    const meta = metadata[0]!._meta?.antigravity as { eagerMcpServers?: string[]; systemPrompt: { append: string } };
+    assert.equal("enabledTools" in meta, false);
     assert.equal(metadata[0]!.mcpServers.length, standalone ? 0 : 1);
-    if (!standalone) assert.equal(metadata[0]!.mcpServers[0]!.name, "pi-agy-bridge_pi");
+    if (!standalone) {
+      assert.equal(metadata[0]!.mcpServers[0]!.name, "pi-agy-bridge_pi");
+      assert.deepEqual(meta.eagerMcpServers, ["pi-agy-bridge_pi"]);
+    } else {
+      assert.equal(meta.eagerMcpServers, undefined);
+    }
     assert.ok(meta.systemPrompt.append.endsWith("RESOLVED_RULE"));
     if (standalone) assert.equal(meta.systemPrompt.append, "RESOLVED_RULE");
     else assert.ok(meta.systemPrompt.append.startsWith("# Bridge Integration Instructions"));
     assert.deepEqual(payloads[0], [
       { type: "text", text: "before native" }, nativeImage,
-      { type: "text", text: `between ${imagePath}` },
-      { type: "image", data: png, mimeType: "image/png" },
-      { type: "text", text: " after path" },
+      { type: "text", text: "after native" },
     ]);
     if (standalone) {
       assert.equal(fixture.get.mock.callCount(), 0);
@@ -133,7 +133,7 @@ for (const mode of modes) {
       assert.ok(fixture.disposals.mock.callCount() > 0);
     } else {
       const active = bridge.liveSessions.getOrCreate(sessionId).activeProcess;
-      assert.ok(active instanceof AcpRuntimeSession);
+      assert.ok(active instanceof CliRuntimeSession);
       assert.equal(fixture.get.mock.callCount(), 1);
       assert.equal(fixture.set.mock.callCount(), 1);
     }
@@ -142,7 +142,7 @@ for (const mode of modes) {
 
 for (const mode of modes) {
   for (const operation of ["new", "load"] as const) {
-    test(`actual AcpDriver.prepareSession: ${mode} ${operation === "load" ? "with compatible checkpoint" : "new"} metadata uses contract system, not raw Context`, async (t) => {
+    test(`actual CliDriver.prepareSession: ${mode} ${operation === "load" ? "with compatible checkpoint" : "new"} metadata uses contract system, not raw Context`, async (t) => {
       const { bridge, driver, metadata, payloads, directory, order, get } = await preparationFixture(t);
       const sessionId = bridge.piContextAdapter.bind(SessionManager.inMemory(directory));
       const session = new LiveSession(sessionId);
@@ -167,19 +167,19 @@ for (const mode of modes) {
 
       const runtime = await driver.prepareSession(input);
 
-      assert.ok(runtime.proc instanceof AcpRuntimeSession);
+      assert.ok(runtime.proc instanceof CliRuntimeSession);
       const expected = mode === SessionMode.Standalone ? "new" : operation;
       assert.deepEqual(order, [expected]);
       assert.equal(get.mock.callCount(), mode === SessionMode.Standalone ? 0 : operation === "load" ? 2 : 1);
       assert.equal(payloads.length, 0, "preparation must never submit a prompt");
       assert.equal(metadata.length, 1);
       if (expected === "load") assert.equal((metadata[0] as acp.LoadSessionRequest).sessionId, "native-session");
-      const meta = metadata[0]!._meta?.antigravity as { enabledTools: unknown; systemPrompt: { append: string } };
-      assert.deepEqual(meta.enabledTools, []);
+      const meta = metadata[0]!._meta?.antigravity as { eagerMcpServers?: string[]; systemPrompt: { append: string } };
       assert.equal(metadata[0]!.mcpServers.length, mode === SessionMode.Standalone ? 0 : 1);
       assert.ok(!meta.systemPrompt.append.includes("WRONG_RAW_SYSTEM"));
       if (mode === SessionMode.Standalone) assert.equal(meta.systemPrompt.append, "CONTRACT_SYSTEM");
       else {
+        assert.deepEqual(meta.eagerMcpServers, ["pi-agy-bridge_pi"]);
         assert.ok(meta.systemPrompt.append.startsWith("# Bridge Integration Instructions"));
         assert.ok(meta.systemPrompt.append.endsWith("# Workspace Instructions\n\nCONTRACT_SYSTEM"));
       }
@@ -187,69 +187,64 @@ for (const mode of modes) {
   }
 }
 
-for (const id of ["acp"] as const) {
-  test(`Provider -> actual ${id}.prepareSession: MCP continuation reuses the pending native prompt`, { timeout: 5000 }, async (t) => {
-    // Reuse the in-memory MCP transport arrangement from acp-instructions.test.ts.
-    const gateway = new CapabilityGateway(tools);
-    t.after(() => gateway.cancelPendingCalls("cleanup"));
-    let toolResult: unknown;
-    const { bridge, directory, payloads, order, metadata, starts } = await preparationFixture(t, async () => {
-      toolResult = await gateway.call("read", { path: "synthetic.txt" });
-    });
-    t.mock.getter(BridgeIPC.prototype, "hasPendingCalls", () => gateway.hasPendingCalls);
-    t.mock.method(BridgeIPC.prototype, "setToolCallHandler", (handler: Parameters<BridgeIPC["setToolCallHandler"]>[0]) => gateway.setToolCallHandler(handler));
-    t.mock.method(BridgeIPC.prototype, "resolveToolResults", (messages: Context["messages"], appendix?: string) => gateway.resolveToolResults(messages, appendix));
-    const sessionId = bridge.piContextAdapter.bind(SessionManager.inMemory(directory));
-    const context: Context = { systemPrompt: "CONTINUATION_RULE", tools, messages: [
-      { role: "user", content: "Read synthetic.txt", timestamp: 1 },
-    ] };
-
-    const first = await streamProvider(model, context, { sessionId }, bridge).result();
-    assert.equal(first.stopReason, "toolUse", first.errorMessage ?? "native tool handoff");
-    assert.ok(gateway.hasPendingCalls);
-    const runtime = bridge.liveSessions.getOrCreate(sessionId).activeProcess;
-    const call = first.content.find((part) => part.type === "toolCall");
-    assert.ok(call?.type === "toolCall");
-    const next: Context = { ...context, messages: [...context.messages, first, {
-      role: "toolResult", toolCallId: call.id, toolName: "read", isError: false,
-      content: [{ type: "text", text: "FILE_CONTENT" }], timestamp: 3,
-    }, { role: "user", content: "Apply this correction before continuing", timestamp: 4 }] };
-    const second = await streamProvider(model, next, { sessionId }, bridge).result();
-
-    assert.equal(second.stopReason, "stop", second.errorMessage ?? "continued native completion");
-    assert.equal(bridge.liveSessions.getOrCreate(sessionId).activeProcess, runtime);
-    assert.deepEqual(order, ["new", "prompt"]);
-    assert.equal(payloads.length, 1, "MCP results must not start a second native prompt");
-    assert.equal(starts.mock.callCount(), 1);
-    assert.equal(metadata.length, 1);
-    assert.equal(gateway.hasPendingCalls, false);
-    assert.match(JSON.stringify(toolResult), /FILE_CONTENT/);
-    assert.match(JSON.stringify(toolResult), /Apply this correction before continuing/);
+test("Provider -> actual cli.prepareSession: MCP continuation reuses the pending native prompt", { timeout: 5000 }, async (t) => {
+  const gateway = new CapabilityGateway(tools);
+  t.after(() => gateway.cancelPendingCalls("cleanup"));
+  let toolResult: unknown;
+  const { bridge, directory, payloads, order, metadata, starts } = await preparationFixture(t, async () => {
+    toolResult = await gateway.call("read", { path: "synthetic.txt" });
   });
-}
+  t.mock.getter(BridgeIPC.prototype, "hasPendingCalls", () => gateway.hasPendingCalls);
+  t.mock.method(BridgeIPC.prototype, "setToolCallHandler", (handler: Parameters<BridgeIPC["setToolCallHandler"]>[0]) => gateway.setToolCallHandler(handler));
+  t.mock.method(BridgeIPC.prototype, "resolveToolResults", (messages: Context["messages"], appendix?: string) => gateway.resolveToolResults(messages, appendix));
+  const sessionId = bridge.piContextAdapter.bind(SessionManager.inMemory(directory));
+  const context: Context = { systemPrompt: "CONTINUATION_RULE", tools, messages: [
+    { role: "user", content: "Read synthetic.txt", timestamp: 1 },
+  ] };
 
-for (const id of ["acp"] as const) {
-  test(`actual ${id}.prepareSession: Standalone bypasses checkpoints and conversation synchronization`, async (t) => {
-    const { bridge, driver, directory, starts, get } = await preparationFixture(t);
-    const session = new LiveSession("standalone-summary");
-    t.after(() => session.dispose());
-    const decide = t.mock.method(bridge.runtimeSessionSync, "decide", () => {
-      assert.fail("Standalone must not select a conversation checkpoint or live runtime");
-    });
-    const runtime = await driver.prepareSession({
-      model, context: { messages: [] }, messages: [{ role: "system", content: "SUMMARY_RULE" }], tools: [],
-      options: undefined, session, preparationId: session.beginPreparation(),
-      store: bridge.runtimeSessionStore, sync: bridge.runtimeSessionSync, mode: SessionMode.Standalone,
-    });
+  const first = await streamProvider(model, context, { sessionId }, bridge).result();
+  assert.equal(first.stopReason, "toolUse", first.errorMessage ?? "native tool handoff");
+  assert.ok(gateway.hasPendingCalls);
+  const runtime = bridge.liveSessions.getOrCreate(sessionId).activeProcess;
+  const call = first.content.find((part) => part.type === "toolCall");
+  assert.ok(call?.type === "toolCall");
+  const next: Context = { ...context, messages: [...context.messages, first, {
+    role: "toolResult", toolCallId: call.id, toolName: "read", isError: false,
+    content: [{ type: "text", text: "FILE_CONTENT" }], timestamp: 3,
+  }, { role: "user", content: "Apply this correction before continuing", timestamp: 4 }] };
+  const second = await streamProvider(model, next, { sessionId }, bridge).result();
 
-    assert.equal(runtime.reconstructContext, true);
-    assert.equal(get.mock.callCount(), 0);
-    assert.equal(decide.mock.callCount(), 0);
-    assert.equal(starts.mock.callCount(), 0);
-    assert.ok(runtime.proc instanceof AcpRuntimeSession);
-    assert.equal(runtime.proc.options.cwd, path.join(directory, "antigravity-acp"));
+  assert.equal(second.stopReason, "stop", second.errorMessage ?? "continued native completion");
+  assert.equal(bridge.liveSessions.getOrCreate(sessionId).activeProcess, runtime);
+  assert.deepEqual(order, ["new", "prompt"]);
+  assert.equal(payloads.length, 1, "MCP results must not start a second native prompt");
+  assert.equal(starts.mock.callCount(), 1);
+  assert.equal(metadata.length, 1);
+  assert.equal(gateway.hasPendingCalls, false);
+  assert.match(JSON.stringify(toolResult), /FILE_CONTENT/);
+  assert.match(JSON.stringify(toolResult), /Apply this correction before continuing/);
+});
+
+test("actual cli.prepareSession: Standalone bypasses checkpoints and conversation synchronization", async (t) => {
+  const { bridge, driver, directory, starts, get } = await preparationFixture(t);
+  const session = new LiveSession("standalone-summary");
+  t.after(() => session.dispose());
+  const decide = t.mock.method(bridge.runtimeSessionSync, "decide", () => {
+    assert.fail("Standalone must not select a conversation checkpoint or live runtime");
   });
-}
+  const runtime = await driver.prepareSession({
+    model, context: { messages: [] }, messages: [{ role: "system", content: "SUMMARY_RULE" }], tools: [],
+    options: undefined, session, preparationId: session.beginPreparation(),
+    store: bridge.runtimeSessionStore, sync: bridge.runtimeSessionSync, mode: SessionMode.Standalone,
+  });
+
+  assert.equal(runtime.reconstructContext, true);
+  assert.equal(get.mock.callCount(), 0);
+  assert.equal(decide.mock.callCount(), 0);
+  assert.equal(starts.mock.callCount(), 0);
+  assert.ok(runtime.proc instanceof CliRuntimeSession);
+  assert.equal(runtime.proc.options.cwd, path.join(directory, AGY_APP_DATA_DIR));
+});
 
 for (const mode of modes) {
   for (const row of [
@@ -262,7 +257,7 @@ for (const mode of modes) {
       { type: "text", text: "\n " }, { type: "text", text: "after" },
     ] },
   ] satisfies { name: string; content: string | ContentPart[]; expected: acp.ContentBlock[] }[]) {
-    test(`Provider -> actual ACP preparation: ${mode} preserves ${row.name}`, async (t) => {
+    test(`Provider -> actual CLI preparation: ${mode} preserves ${row.name}`, async (t) => {
       const { bridge, directory, payloads } = await preparationFixture(t);
       const standalone = mode === SessionMode.Standalone;
       const sessionId = standalone ? "whitespace-summary" : bridge.piContextAdapter.bind(SessionManager.inMemory(directory));

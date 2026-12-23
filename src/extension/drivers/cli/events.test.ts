@@ -133,10 +133,11 @@ describe("EventProcessor", () => {
 
   const artifactSession = "550e8400-e29b-41d4-a716-446655440000";
   const geminiHome = expandHome(process.env.GEMINI_HOME || path.join(os.homedir(), ".gemini"));
-  const stepsRoot = path.resolve(geminiHome, "antigravity-cli", "brain", artifactSession, ".system_generated", "steps");
+  const stepsRoot = path.resolve(geminiHome, "pi-agy-bridge", "brain", artifactSession, ".system_generated", "steps");
   const artifactTitle = `File brain/${artifactSession}/.system_generated/steps/1/output.txt`;
+  const relativeArtifactTitle = `File ../../../.gemini/pi-agy-bridge/brain/${artifactSession}/.system_generated/steps/1/output.txt`;
   const artifactInput = { Path: path.join(stepsRoot, "1", "output.txt") };
-  const mcpRoot = path.resolve(geminiHome, "antigravity-cli", "mcp", "pi-agy-bridge_pi");
+  const mcpRoot = path.resolve(geminiHome, "pi-agy-bridge", "mcp", "pi-agy-bridge_pi");
   const mcpSchemaInput = { Path: path.join(mcpRoot, "read.json") };
   const mcpSchemaTitle = `File mcp/pi-agy-bridge_pi/read.json`;
 
@@ -149,6 +150,15 @@ describe("EventProcessor", () => {
     { name: "name identifies tool despite conflicting title", call: { title: "edit_file", name: "read_file" }, warning: "read_file" },
     { name: "kind alone does not identify a native tool", call: { kind: "read" }, warning: "unknown tool" },
     { name: "registered MCP tool", call: { title: "read", _meta: { mcp: { server: "pi-agy-bridge_pi", tool: "read" } } } },
+    { name: "eager registered MCP tool", call: { name: "mcp_pi-agy-bridge_pi_read", title: "Run mcp_pi-agy-bridge_pi_read" } },
+    { name: "eager title without a name", call: { title: "Run mcp_pi-agy-bridge_pi_read" } },
+    { name: "eager name with a display title", call: { name: "mcp_pi-agy-bridge_pi_read", title: "Read file" } },
+    { name: "foreign name despite Pi eager title", call: { name: "mcp_other_read", title: "Run mcp_pi-agy-bridge_pi_read" }, warning: "read" },
+    { name: "foreign eager title despite Pi name", call: { name: "mcp_pi-agy-bridge_pi_read", title: "Running mcp_other_read" }, warning: "read" },
+    { name: "foreign eager title despite Pi metadata", call: { title: "Running mcp_other_read", _meta: { mcp: { server: "pi-agy-bridge_pi", tool: "read" } } }, warning: "read" },
+    { name: "non-Pi name despite Pi metadata", call: { name: "read_file", _meta: { mcp: { server: "pi-agy-bridge_pi", tool: "read" } } }, warning: "read" },
+    { name: "eager unregistered MCP tool", call: { name: "mcp_pi-agy-bridge_pi_unknown", title: "Run mcp_pi-agy-bridge_pi_unknown" }, warning: "unknown" },
+    { name: "eager mismatched display title warns", call: { name: "mcp_pi-agy-bridge_pi_read", title: "Run mcp_pi-agy-bridge_pi_bash" }, warning: "read" },
     { name: "unregistered MCP tool", call: { title: "read_file", _meta: { mcp: { server: "pi-agy-bridge_pi", tool: "unknown" } } }, warning: "unknown" },
     { name: "foreign MCP tool", call: { title: "Running read_file", _meta: { mcp: { server: "other", tool: "read" } } }, warning: "read" },
   ];
@@ -175,9 +185,10 @@ describe("EventProcessor", () => {
     name: string; calls: ToolCallUpdate[]; warned: boolean; sessionId?: string; warningName?: string;
   }[] = [
     { name: "session UUID artifact", calls: [artifactCall], warned: false },
-    { name: "MCP tool schema path", calls: [{ toolCallId: "mcp-schema", title: mcpSchemaTitle, rawInput: mcpSchemaInput, status: "completed" }], warned: false },
-    { name: "MCP tool schema native title", calls: [{ toolCallId: "mcp-schema", title: "read_file", rawInput: mcpSchemaInput, status: "completed" }], warned: false },
-    { name: "MCP foreign server path", calls: [{ toolCallId: "foreign-schema", title: "read_file", rawInput: { Path: path.resolve(geminiHome, "antigravity-cli", "mcp", "other", "read.json") }, status: "completed" }], warned: true },
+    { name: "cwd-relative File display title for step artifact", calls: [{ ...artifactCall, title: relativeArtifactTitle }], warned: false },
+    { name: "MCP tool schema path rejected in eager mode", calls: [{ toolCallId: "mcp-schema", title: mcpSchemaTitle, rawInput: mcpSchemaInput, status: "completed" }], warned: true },
+    { name: "MCP tool schema native title rejected in eager mode", calls: [{ toolCallId: "mcp-schema", title: "read_file", rawInput: mcpSchemaInput, status: "completed" }], warned: true },
+    { name: "MCP foreign server path", calls: [{ toolCallId: "foreign-schema", title: "read_file", rawInput: { Path: path.resolve(geminiHome, "pi-agy-bridge", "mcp", "other", "read.json") }, status: "completed" }], warned: true },
     { name: "MCP non-schema file", calls: [{ toolCallId: "mcp-txt", title: "read_file", rawInput: { Path: path.join(mcpRoot, "notes.txt") }, status: "completed" }], warned: true },
     { name: "read kind", calls: [{ ...artifactCall, kind: "read" }], warned: false },
     { name: "native title still checks path", calls: [{ ...artifactCall, title: "read_file", rawInput: { Path: "/tmp/outside-artifact.txt" } }], warned: true },

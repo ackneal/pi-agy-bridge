@@ -1,57 +1,16 @@
-import fs from "node:fs";
 import path from "node:path";
 import { debugLog, isDebugEnabled } from "../shared/debug.ts";
 import { getCurrentSystemPrompt, normalizeContext, type Context, type ImageContent, type Message, type TextContent, type Tool } from "@earendil-works/pi-ai";
+import { AGY_APP_DATA_DIR } from "../drivers/cwd.ts";
 import type { BridgeMessage, ContentPart } from "../drivers/types.ts";
 
-type ContextPart = string | ImageContent;
-
-const SUPPORTED_IMAGE_EXTENSIONS: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-  ".heic": "image/heic",
-  ".bmp": "image/bmp",
-};
-
-const IMAGE_PATH_REGEX = /(?:[A-Za-z]:[\\/]|(?:\.{1,2}[\\/])|\/)[^\s"'>\)]+\.(?:png|jpe?g|webp|gif|heic|bmp)\b/gi;
-const MAX_DETECTED_IMAGE_BYTES = 20 * 1024 * 1024; // 20MB limit
-
-export function extractImagesFromText(text: string): ContextPart[] {
-  const parts: ContextPart[] = [];
-  let lastIndex = 0;
-
-  for (const match of text.matchAll(IMAGE_PATH_REGEX)) {
-    const filePath = match[0];
-    const matchIndex = match.index ?? 0;
-
-    const ext = path.extname(filePath).toLowerCase();
-    const mimeType = SUPPORTED_IMAGE_EXTENSIONS[ext];
-    if (!mimeType) continue;
-
-    try {
-      if (fs.existsSync(filePath)) {
-        const stat = fs.statSync(filePath);
-        if (stat.isFile() && stat.size > 0 && stat.size <= MAX_DETECTED_IMAGE_BYTES) {
-          const textBefore = text.slice(lastIndex, matchIndex + filePath.length);
-          if (textBefore) parts.push(textBefore);
-          const data = fs.readFileSync(filePath).toString("base64");
-          parts.push({ type: "image", data, mimeType });
-          lastIndex = matchIndex + filePath.length;
-        }
-      }
-    } catch {
-      // Ignore file access errors and leave as plain text
-    }
-  }
-
-  const trailing = text.slice(lastIndex);
-  if (trailing) parts.push(trailing);
-
-  return parts.length ? parts : [text];
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
+
+const SYSTEM_GENERATED_RE = new RegExp(
+  `(?:^|/)(?:${escapeRegExp(AGY_APP_DATA_DIR)}|antigravity-cli)/brain/[^/]+/\\.system_generated/`
+);
 
 function userParts(message: Extract<Message, { role: "user" }>): ContentPart[] {
   return typeof message.content === "string"
@@ -131,7 +90,7 @@ function filterHistory(messages: readonly Message[]): Message[] {
       const file = block.arguments.path;
       if (typeof file !== "string" || file.includes("\0")) continue;
       const normalized = path.posix.normalize(file.replaceAll("\\", "/"));
-      if (/(?:^|\/)\.gemini\/antigravity-cli\/brain\/[^/]+\/\.system_generated\//.test(normalized)) removed.add(block.id);
+      if (SYSTEM_GENERATED_RE.test(normalized)) removed.add(block.id);
     }
 
     const content = message.content.filter((block) => block.type !== "thinking" && !(block.type === "toolCall" && removed.has(block.id)));

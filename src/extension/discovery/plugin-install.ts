@@ -1,4 +1,3 @@
-import { createMcpLaunchDescriptor } from "../bridge/mcp-launch.ts";
 import { randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
@@ -16,32 +15,10 @@ export const DEFAULT_AGY_PLUGIN_DIR = fileURLToPath(new URL("../../../plugin", i
 
 export { resolveMcpEntrypoint } from "../bridge/mcp-launch.ts";
 
-export function buildCliProcessEnvironment(endpoint: string): NodeJS.ProcessEnv {
-  const launch = createMcpLaunchDescriptor(endpoint);
+export function buildCliProcessEnvironment(): NodeJS.ProcessEnv {
   return {
     PI_AGY_BRIDGE_RECOVERY: "1",
-    PI_AGY_BRIDGE_MCP_RUNTIME: launch.command,
     PI_AGY_BRIDGE_HOOK_RUNTIME: process.execPath,
-    PI_AGY_BRIDGE_MCP_ENTRYPOINT: launch.args[0],
-    PI_AGY_BRIDGE_MCP_ENDPOINT: endpoint,
-  };
-}
-
-export function generateMcpConfig(): {
-  mcpServers: {
-    pi: {
-      command: string;
-      args: string[];
-    };
-  };
-} {
-  return {
-    mcpServers: {
-      pi: {
-        command: "sh",
-        args: ["-c", 'exec "$PI_AGY_BRIDGE_MCP_RUNTIME" "$PI_AGY_BRIDGE_MCP_ENTRYPOINT" --endpoint "$PI_AGY_BRIDGE_MCP_ENDPOINT"'],
-      },
-    },
   };
 }
 
@@ -55,6 +32,35 @@ export function ensureAgyPluginInstalled(
   return installation;
 }
 
+type PluginAssetMatch = "exact" | "extra" | "stale";
+
+export async function comparePluginAssets(sourceDir: string, targetDir: string): Promise<PluginAssetMatch> {
+  async function compare(source: string, target: string): Promise<PluginAssetMatch> {
+    const [expected, actual] = await Promise.all([fs.lstat(source), fs.lstat(target)]);
+    if (expected.isFile() && actual.isFile()) {
+      const [bundled, installed] = await Promise.all([fs.readFile(source), fs.readFile(target)]);
+      return bundled.equals(installed) ? "exact" : "stale";
+    }
+    if (!expected.isDirectory() || !actual.isDirectory()) return "stale";
+
+    const [entries, installed] = await Promise.all([fs.readdir(source), fs.readdir(target)]);
+    const extras = new Set(installed);
+    let match: PluginAssetMatch = "exact";
+    for (const entry of entries) {
+      if (!extras.delete(entry)) return "stale";
+      const child = await compare(path.join(source, entry), path.join(target, entry));
+      if (child === "stale") return "stale";
+      if (child === "extra") match = "extra";
+    }
+
+    // Only the legacy bridge config warrants replacing an otherwise current tree.
+    if (source === sourceDir && extras.has("mcp_config.json")) return "stale";
+    return extras.size ? "extra" : match;
+  }
+
+  return compare(sourceDir, targetDir);
+}
+
 async function installPlugin(agyPath: string | undefined, pluginDir: string): Promise<void> {
   const sourceDir = path.resolve(pluginDir);
   const sourceManifest = await readPluginManifest(path.join(sourceDir, "plugin.json"));
@@ -62,16 +68,7 @@ async function installPlugin(agyPath: string | undefined, pluginDir: string): Pr
 
   const targetDir = path.join(os.homedir(), ".gemini", "config", "plugins", sourceManifest.name);
   const installedManifest = await readPluginManifest(path.join(targetDir, "plugin.json"));
-  if (installedManifest?.version === sourceManifest.version) {
-    try {
-      // Required bridge assets added without changing the plugin version.
-      await fs.access(path.join(targetDir, "agents", "pi-bridge.md"));
-      await fs.access(path.join(targetDir, "hooks", "gate-tools.js"));
-      return;
-    } catch (error) {
-      if (!isNodeError(error, "ENOENT")) throw error;
-    }
-  }
+  if (installedManifest?.version === sourceManifest.version && await comparePluginAssets(sourceDir, targetDir) !== "stale") return;
 
   if (!installedManifest) {
     await installWithAgy(resolveAgyExecutable(agyPath), sourceDir);
@@ -108,11 +105,6 @@ async function synchronizePlugin(sourceDir: string, targetDir: string): Promise<
 
   try {
     await fs.cp(sourceDir, temporaryDir, { recursive: true });
-    const effectiveMcpConfig = generateMcpConfig();
-    await fs.writeFile(
-      path.join(temporaryDir, "mcp_config.json"),
-      JSON.stringify(effectiveMcpConfig, null, 2)
-    );
     const backupDir = `${temporaryDir}.backup`;
     let backedUp = false;
     try {

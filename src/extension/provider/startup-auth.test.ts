@@ -9,7 +9,6 @@ import test from "node:test";
 import type { Credential, OAuthCredential, Provider } from "@earendil-works/pi-ai";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { ModelRegistry, ModelRuntime, readStoredCredential, type ExtensionAPI, type ExtensionContext, type SessionStartEvent } from "@earendil-works/pi-coding-agent";
-import { Driver as AcpDriver } from "../drivers/acp/driver.ts";
 import { Driver as CliDriver } from "../drivers/cli/driver.ts";
 import type { DriverAuthentication } from "../drivers/types.ts";
 import { parseModelsOutput } from "../discovery/models.ts";
@@ -225,20 +224,19 @@ for (const row of [
   });
 }
 
-for (const driverId of ["cli", "acp"] as const) {
-  test(`saved ${driverId} is restored before registration and survives authenticated startup`, async (t) => {
+for (const savedDriver of ["cli", "acp"] as const) {
+  test(`saved ${savedDriver} credential is accepted and survives authenticated startup`, async (t) => {
     const directory = await registerAuthHomeFixture(t);
     const authPath = path.join(directory, "auth.json");
-    const original = { ...createAgyBridgeCredential(driverId), expires: 4102444800000 };
+    const original = { ...createAgyBridgeCredential("cli"), driver: savedDriver, expires: 4102444800000 };
     await writeFile(authPath, JSON.stringify({ agy: original }));
     const events: string[] = [];
-    const models = parseModelsOutput("gemini-3.8-flash-high  Gemini 3.8 Flash (High)")
-      .map((model) => ({ ...model, agyDriver: driverId }));
-    const discoveries = [CliDriver, AcpDriver].map((Driver) => t.mock.method(Driver.prototype, "discoverModels", async function (this: CliDriver | AcpDriver) {
-      assert.equal(this.id, driverId);
+    const models = parseModelsOutput("gemini-3.8-flash-high  Gemini 3.8 Flash (High)");
+    const discovery = t.mock.method(CliDriver.prototype, "discoverModels", async function (this: CliDriver) {
+      assert.equal(this.id, "cli");
       events.push(`discover:${this.id}`);
       return models;
-    }));
+    });
     let provider!: Provider;
     let start!: (event: SessionStartEvent, context: ExtensionContext) => void;
     let shutdown!: () => Promise<void>;
@@ -249,14 +247,14 @@ for (const driverId of ["cli", "acp"] as const) {
       },
       registerCommand() {},
       registerProvider: (registered: Provider) => {
-        assert.equal(bridge.driver.id, driverId);
+        assert.equal(bridge.driver.id, "cli");
         events.push(`register:${bridge.driver.id}`);
         provider = registered;
       },
     } as unknown as ExtensionAPI);
     const authenticated = deferred<boolean>();
     const probe = t.mock.method(bridge.driver.authentication, "probe", () => {
-      assert.equal(bridge.driver.id, driverId);
+      assert.equal(bridge.driver.id, "cli");
       events.push(`probe:${bridge.driver.id}`);
       return authenticated.promise;
     });
@@ -267,7 +265,6 @@ for (const driverId of ["cli", "acp"] as const) {
     const refresh = t.mock.fn(async (options: unknown) => {
       try {
         assert.deepEqual(options, { providers: ["agy"], allowNetwork: true });
-        assert.deepEqual(readStoredCredential("agy", authPath), original);
         await provider.refreshModels!({
           allowNetwork: true, signal: new AbortController().signal,
           publish: async (publication) => { publication.update?.(); return true; },
@@ -282,99 +279,105 @@ for (const driverId of ["cli", "acp"] as const) {
       await shutdown?.();
     });
 
-    assert.equal(bridge.driver.id, driverId);
+    assert.equal(bridge.driver.id, "cli");
     assert.deepEqual(events, []);
     bridge.start();
-    assert.deepEqual(events, [`register:${driverId}`]);
+    assert.deepEqual(events, ["register:cli"]);
     assert.equal(start({ type: "session_start", reason: "startup" }, {
       hasUI: false, sessionManager: { getSessionId: () => "restored-driver" }, modelRegistry: { refresh },
     } as unknown as ExtensionContext), undefined);
-    assert.deepEqual(events, [`register:${driverId}`, `probe:${driverId}`]);
+    assert.deepEqual(events, ["register:cli", "probe:cli"]);
     assert.equal(refresh.mock.callCount(), 0);
     authenticated.resolve(true);
     await completed.promise;
 
-    assert.deepEqual(events, [`register:${driverId}`, `probe:${driverId}`, `discover:${driverId}`]);
+    assert.deepEqual(events, ["register:cli", "probe:cli", "discover:cli"]);
     assert.equal(probe.mock.callCount(), 1);
     assert.equal(login.mock.callCount(), 0);
-    assert.equal(piLogin.mock.callCount(), 0);
+    assert.equal(piLogin.mock.callCount(), savedDriver === "acp" ? 1 : 0);
     assert.equal(piLogout.mock.callCount(), 0);
     assert.equal(refresh.mock.callCount(), 1);
-    assert.equal(discoveries[0]!.mock.callCount(), driverId === "cli" ? 1 : 0);
-    assert.equal(discoveries[1]!.mock.callCount(), driverId === "acp" ? 1 : 0);
-    assert.equal(bridge.driver.id, driverId);
+    assert.equal(discovery.mock.callCount(), 1);
+    assert.equal(bridge.driver.id, "cli");
     assert.equal(provider.getModels()[0]?.id, models[0]!.id);
-    assert.deepEqual(readStoredCredential("agy", authPath), original);
+    const updated = readStoredCredential("agy", authPath);
+    assert.equal(updated?.type, "oauth");
+    if (updated?.type === "oauth") assert.equal(updated.driver, "cli");
   });
 }
 
-for (const driverId of ["cli", "acp"] as const) {
-  for (const outcome of ["success", "required", "error"] as const) {
-    for (const saved of ["absent", "matching", "other driver"] as const) {
-      test(`${driverId} startup ${outcome} with ${saved} credential`, async (t) => {
-        const directory = await registerAuthHomeFixture(t);
-        const authPath = path.join(directory, "auth.json");
-        const original = saved === "absent" ? undefined : { ...createAgyBridgeCredential(), driver: saved === "matching" ? driverId : driverId === "cli" ? "acp" : "cli" };
-        if (original) await writeFile(authPath, JSON.stringify({ agy: original }));
-        let start!: (event: SessionStartEvent, context: ExtensionContext) => void;
-        let shutdown!: () => Promise<void>;
-        const driver = driverId === "cli" ? new CliDriver() : new AcpDriver();
-        const probe = t.mock.method(driver.authentication, "probe", async () => {
-          if (outcome === "error") throw new Error("fixture connection failure");
-          return outcome === "success";
-        });
-        const login = t.mock.method(driver.authentication, "login", async () => { throw new Error("must not log in"); });
-        const sendMessage = t.mock.fn();
-        const notify = t.mock.fn();
-        const setStatus = t.mock.fn();
-        const pi = {
-          on: (event: string, handler: unknown) => {
-            if (event === "session_start") start = handler as typeof start;
-            if (event === "session_shutdown") shutdown = handler as typeof shutdown;
-          },
-          registerCommand: () => {}, registerProvider: () => {}, sendMessage,
-        } as unknown as ExtensionAPI;
-        const bridge = new Bridge(pi, driver);
-        let refreshed!: () => void;
-        const completed = new Promise<void>((resolve) => { refreshed = resolve; });
-        const refresh = t.mock.fn(async () => { refreshed(); });
-        const hasUI = saved === "matching";
-        const context = { hasUI, ui: { notify, setStatus }, sessionManager: { getSessionId: () => "fixture" }, modelRegistry: { refresh } } as unknown as ExtensionContext;
-        bridge.start();
-        t.after(() => shutdown());
+for (const outcome of ["success", "required", "error", "missing executable"] as const) {
+  for (const saved of ["absent", "matching", "legacy acp"] as const) {
+    test(`cli startup ${outcome} with ${saved} credential`, async (t) => {
+      const directory = await registerAuthHomeFixture(t);
+      const authPath = path.join(directory, "auth.json");
+      const original = saved === "absent" ? undefined : { ...createAgyBridgeCredential("cli"), driver: saved === "matching" ? "cli" : "acp" };
+      if (original) await writeFile(authPath, JSON.stringify({ agy: original }));
+      let start!: (event: SessionStartEvent, context: ExtensionContext) => void;
+      let shutdown!: () => Promise<void>;
+      const driver = new CliDriver();
+      const probe = outcome === "missing executable"
+        ? t.mock.method(driver, "detectExecutable", () => undefined)
+        : t.mock.method(driver.authentication, "probe", async () => {
+            if (outcome === "error") throw new Error("fixture connection failure");
+            return outcome === "success";
+          });
+      const login = t.mock.method(driver.authentication, "login", async () => { throw new Error("must not log in"); });
+      const sendMessage = t.mock.fn();
+      const notify = t.mock.fn();
+      const setStatus = t.mock.fn();
+      const pi = {
+        on: (event: string, handler: unknown) => {
+          if (event === "session_start") start = handler as typeof start;
+          if (event === "session_shutdown") shutdown = handler as typeof shutdown;
+        },
+        registerCommand: () => {}, registerProvider: () => {}, sendMessage,
+      } as unknown as ExtensionAPI;
+      const bridge = new Bridge(pi, driver);
+      let refreshed!: () => void;
+      const completed = new Promise<void>((resolve) => { refreshed = resolve; });
+      const refresh = t.mock.fn(async () => { refreshed(); });
+      const hasUI = saved === "matching";
+      const context = { hasUI, ui: { notify, setStatus }, sessionManager: { getSessionId: () => "fixture" }, modelRegistry: { refresh } } as unknown as ExtensionContext;
+      bridge.start();
+      t.after(() => shutdown());
 
-        const piLogin = t.mock.method(ModelRuntime.prototype, "login");
-        const piLogout = t.mock.method(ModelRuntime.prototype, "logout");
-        assert.equal(start({ type: "session_start", reason: "startup" }, context), undefined);
-        await completed;
+      const piLogin = t.mock.method(ModelRuntime.prototype, "login");
+      const piLogout = t.mock.method(ModelRuntime.prototype, "logout");
+      assert.equal(start({ type: "session_start", reason: "startup" }, context), undefined);
+      await completed;
 
-        assert.equal(probe.mock.callCount(), 1);
-        assert.equal(login.mock.callCount(), 0);
-        assert.equal(refresh.mock.callCount(), 1);
-        const record = readStoredCredential("agy", authPath);
-        if (outcome === "success") {
-          assert.equal(record?.type, "oauth");
-          if (record?.type === "oauth") assert.equal(record.driver, driverId);
-        } else if (outcome === "required") assert.equal(record, undefined);
-        else assert.deepEqual(record, original);
-        assert.equal(sendMessage.mock.callCount(), outcome === "required" && !hasUI ? 1 : 0);
-        assert.equal(notify.mock.callCount(), 0);
-        assert.equal(setStatus.mock.callCount(), outcome === "required" && hasUI ? 1 : 0);
-        if (outcome === "required") {
-          const message = hasUI ? setStatus.mock.calls[0]!.arguments[1] : sendMessage.mock.calls[0]!.arguments[0].content;
-          assert.match(message, /\/login.*Antigravity \[pi-agy-bridge\]/);
+      assert.equal(probe.mock.callCount(), 1);
+      assert.equal(login.mock.callCount(), 0);
+      assert.equal(refresh.mock.callCount(), 1);
+      const record = readStoredCredential("agy", authPath);
+      if (outcome === "success") {
+        assert.equal(record?.type, "oauth");
+        if (record?.type === "oauth") assert.equal(record.driver, "cli");
+      } else if (outcome === "required") assert.equal(record, undefined);
+      else assert.deepEqual(record, original);
+      const reminder = outcome === "required" || outcome === "missing executable";
+      assert.equal(sendMessage.mock.callCount(), reminder && !hasUI ? 1 : 0);
+      assert.equal(notify.mock.callCount(), 0);
+      assert.equal(setStatus.mock.callCount(), reminder && hasUI ? 1 : 0);
+      if (reminder) {
+        const message = hasUI ? setStatus.mock.calls[0]!.arguments[1] : sendMessage.mock.calls[0]!.arguments[0].content;
+        if (outcome === "required") assert.match(message, /\/login.*Antigravity \[pi-agy-bridge\]/);
+        else {
+          assert.match(message, /install.*agy.*PATH/i);
+          assert.doesNotMatch(message, /\/login/);
         }
+      }
 
-        start({ type: "session_start", reason: "startup" }, context);
-        start({ type: "session_start", reason: "reload" }, context);
-        await setImmediate();
-        assert.equal(probe.mock.callCount(), 1);
-        assert.equal(piLogin.mock.callCount(), outcome === "success" && saved !== "matching" ? 1 : 0);
-        assert.equal(piLogout.mock.callCount(), outcome === "required" && saved !== "absent" ? 1 : 0);
-        assert.equal(sendMessage.mock.callCount(), outcome === "required" && !hasUI ? 1 : 0);
-        assert.equal(notify.mock.callCount(), 0);
-        if (outcome === "required" && hasUI) assert.deepEqual(setStatus.mock.calls.at(-1)?.arguments, ["agy-bridge", undefined]);
-      });
-    }
+      start({ type: "session_start", reason: "startup" }, context);
+      start({ type: "session_start", reason: "reload" }, context);
+      await setImmediate();
+      assert.equal(probe.mock.callCount(), 1);
+      assert.equal(piLogin.mock.callCount(), outcome === "success" && saved !== "matching" ? 1 : 0);
+      assert.equal(piLogout.mock.callCount(), outcome === "required" && saved !== "absent" ? 1 : 0);
+      assert.equal(sendMessage.mock.callCount(), reminder && !hasUI ? 1 : 0);
+      assert.equal(notify.mock.callCount(), 0);
+      if (reminder && hasUI) assert.deepEqual(setStatus.mock.calls.at(-1)?.arguments, ["agy-bridge", undefined]);
+    });
   }
 }

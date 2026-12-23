@@ -14,7 +14,7 @@ describe("Antigravity CLI Driver", () => {
     assert.equal(driver.id, "cli");
     assert.equal(driver.label, "Antigravity CLI");
     assert.equal(driver.sessionVersion, "cli:v1");
-    assert.deepEqual(driver.initialModels, []);
+    assert.ok(driver.initialModels.some((model) => model.id === "gemini-3.8-flash"));
   });
 
   describe("discovery and usage", () => {

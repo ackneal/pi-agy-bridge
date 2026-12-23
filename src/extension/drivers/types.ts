@@ -18,15 +18,6 @@ export type BridgeMessage =
   | { role: "system"; content: string }
   | { role: "user"; content: string | ContentPart[] };
 
-export interface DriverInstallationProgress {
-  phase: "download" | "verify" | "extract" | "validate" | "complete" | "error" | "cancelled";
-  version: string;
-  platform: string;
-  message: string;
-  downloadedBytes?: number;
-  totalBytes?: number;
-}
-
 export interface DriverAuthentication {
   label: string;
   /** Checks existing authentication without prompting or opening a browser. */
@@ -71,7 +62,6 @@ export interface BridgeDriver {
   readonly authentication: DriverAuthentication;
   readonly initialModels: readonly AnyModel[];
   readonly pluginError?: DriverFailure | undefined;
-  onInstallationProgress?: ((progress: DriverInstallationProgress) => void) | undefined;
   validateSelection(model: Model<any>, options: SimpleStreamOptions | undefined): void;
   /** Returns the runtime already owned by input.session, whether reused or newly installed. */
   prepareSession(input: PrepareDriverInput): Promise<PreparedDriverSession>;
@@ -82,7 +72,7 @@ export interface BridgeDriver {
   detectExecutable(): string | undefined;
 }
 
-export type DriverId = "cli" | "acp";
+export type DriverId = "cli";
 
 export interface DriverSubmission {
   model: Model<any>;

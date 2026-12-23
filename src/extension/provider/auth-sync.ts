@@ -18,6 +18,7 @@ export async function synchronizeAgyAuthentication(
   if (authentication.status === "unknown") return;
   if (authentication.status === "unauthenticated" && !original) return;
   if (authentication.status === "authenticated" && original?.type === "oauth"
+    && (original.driver === undefined || original.driver === driver)
     && isAgyBridgeEnabled(original, driver)) return;
 
   const marker = authentication.status === "authenticated" ? createAgyBridgeCredential(driver) : undefined;

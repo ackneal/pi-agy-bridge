@@ -2,6 +2,7 @@ import type { Usage } from "@earendil-works/pi-ai";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import path from "node:path";
+import { AGY_APP_DATA_DIR } from "./cwd.ts";
 import { debugLog } from "../shared/debug.ts";
 
 const TAIL_BYTES = 1024 * 1024;
@@ -40,11 +41,13 @@ function parseModelUsage(row: Record<string, unknown>): { step: number; timestam
 
 export async function readLastCallUsage(
   home: string,
-  driver: "cli" | "acp",
   sessionId: string,
+  appDataDir: string = AGY_APP_DATA_DIR,
 ): Promise<{ step: number; timestamp: number; usage: Usage } | undefined> {
-  if (!/^[A-Za-z0-9_-]+$/.test(sessionId) || (driver !== "cli" && driver !== "acp")) return undefined;
-  const filename = path.join(home, `antigravity-${driver}`, "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
+  if (!/^[A-Za-z0-9_-]+$/.test(sessionId) || !/^[A-Za-z0-9._-]+$/.test(appDataDir) || appDataDir === "." || appDataDir === "..") {
+    return undefined;
+  }
+  const filename = path.join(home, appDataDir, "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
 
   try {
     // Nonblocking open also lets us reject FIFOs without waiting for a writer.

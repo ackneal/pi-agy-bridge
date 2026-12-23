@@ -7,16 +7,22 @@ const year = 365 * 24 * 60 * 60 * 1000;
 const prefix = "agy-bridge:";
 const syntheticKey = "enabled";
 
-export function createAgyBridgeCredential(driver?: DriverId): OAuthCredential {
-  return { type: "oauth", access: "", refresh: "", expires: Date.now() + year, ...(driver ? { driver } : {}) };
+export function createAgyBridgeCredential(driver: DriverId = "cli"): OAuthCredential {
+  return { type: "oauth", access: "", refresh: "", expires: Date.now() + year, driver };
 }
 
 export function isAgyBridgeEnabled(credential: Credential | undefined, driver?: DriverId): boolean {
-  if (driver && credential?.type === "oauth" && credential.driver !== undefined && credential.driver !== driver) return false;
+  if (credential?.type === "oauth") {
+    if (credential.access !== "" || credential.refresh !== "") return false;
+    if (credential.driver === undefined) return true;
+    // Accept legacy "acp" bridge markers seamlessly on the consolidated "cli" driver.
+    if (credential.driver === "acp" && (driver === undefined || driver === "cli")) return true;
+    return driver === undefined ? credential.driver === "cli" : credential.driver === driver;
+  }
   if (credential?.type === "api_key") {
     return credential.env?.AGY_BRIDGE_ENABLED === "1" || getAgyBridgeAuthEnvironment(credential.key) !== undefined;
   }
-  return credential?.type === "oauth" && credential.access === "" && credential.refresh === "";
+  return false;
 }
 
 export function getAgyBridgeAuthEnvironment(apiKey?: string): Record<string, string> | undefined {
@@ -46,7 +52,7 @@ export class AgyAuthentication {
   private backend: DriverAuthentication;
   private driver: DriverId | undefined;
 
-  constructor(backend: DriverAuthentication, beforeLogin: () => Promise<void>, driver?: DriverId) {
+  constructor(backend: DriverAuthentication, beforeLogin: () => Promise<void>, driver: DriverId = "cli") {
     this.backend = backend;
     this.driver = driver;
     const self = this;
@@ -77,7 +83,7 @@ export class AgyAuthentication {
         signal.throwIfAborted();
         this.lifecycle.signal.throwIfAborted();
         if (!isAgyBridgeEnabled(credential, this.driver)) throw new Error("Invalid Antigravity CLI bridge credentials");
-        return { ...credential, expires: Date.now() + year };
+        return { ...credential, expires: Date.now() + year, driver: this.driver ?? "cli" };
       },
       toAuth: async (credential) => {
         this.lifecycle.signal.throwIfAborted();
@@ -124,7 +130,7 @@ export class AgyAuthentication {
     };
   }
 
-  public setBackend(backend: DriverAuthentication, driver?: DriverId): void {
+  public setBackend(backend: DriverAuthentication, driver: DriverId = "cli"): void {
     ++this.generation;
     this.detectionCancellation.abort(new DOMException("Antigravity authentication backend changed", "AbortError"));
     this.detectionCancellation = new AbortController();

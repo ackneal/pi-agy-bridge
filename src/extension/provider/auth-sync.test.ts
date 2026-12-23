@@ -35,49 +35,55 @@ async function createAuthSyncFixture(t: TestContext, original?: Credential) {
   return { directory, authPath, authentication };
 }
 
-for (const driver of ["cli", "acp"] as const) {
-  for (const status of ["authenticated", "unauthenticated", "unknown"] as const) {
-    for (const kind of ["absent", "legacy", "untagged", "matching", "historical", "other driver", "custom", "user oauth"] as const) {
-      test(`${driver} synchronization is idempotent: ${status}, ${kind}`, async (t) => {
-        const original: Credential | undefined = kind === "absent" ? undefined
-          : kind === "custom" ? { type: "api_key", key: "custom" }
-          : kind === "user oauth" ? { type: "oauth", access: "user-token", refresh: "refresh-token", expires: Date.now() + 10000 }
-          : kind === "legacy" ? { type: "api_key", env: { AGY_BRIDGE_ENABLED: "1", AGY_BRIDGE_LOGIN_EPOCH: "old" } }
-          : createAgyBridgeCredential(kind === "untagged" ? undefined : kind === "other driver" ? driver === "cli" ? "acp" : "cli" : driver);
-        if (kind === "historical" && original?.type === "oauth") original.loginEpoch = "old";
-        const fixture = await createAuthSyncFixture(t, original);
-        fixture.authentication.setBackend({ label: "Fixture", probe: async () => true, login: async () => { throw new Error("must not log in to backend"); } }, driver);
-        fixture.authentication.status = status;
-        const before = await readFile(fixture.authPath, "utf8");
-        const login = t.mock.method(ModelRuntime.prototype, "login");
-        const logout = t.mock.method(ModelRuntime.prototype, "logout");
-        const managed = kind !== "custom" && kind !== "user oauth";
-        const initialize = status === "authenticated" && managed && ["absent", "legacy", "other driver"].includes(kind);
-        const remove = status === "unauthenticated" && managed && original !== undefined;
+function legacyAcpCredential() {
+  return { ...createAgyBridgeCredential("cli"), driver: "acp" };
+}
 
-        await synchronizeAgyAuthentication(fixture.authentication, driver, fixture.authPath, signal, original);
-        const result = readStoredCredential("agy", fixture.authPath);
-        await synchronizeAgyAuthentication(fixture.authentication, driver, fixture.authPath, signal, result);
+for (const status of ["authenticated", "unauthenticated", "unknown"] as const) {
+  for (const kind of ["absent", "legacy", "untagged", "matching", "historical", "legacy acp", "custom", "user oauth"] as const) {
+    test(`cli synchronization is idempotent: ${status}, ${kind}`, async (t) => {
+      const driver = "cli" as const;
+      const untagged = { type: "oauth" as const, access: "", refresh: "", expires: Date.now() + 10000 };
+      const original: Credential | undefined = kind === "absent" ? undefined
+        : kind === "custom" ? { type: "api_key", key: "custom" }
+        : kind === "user oauth" ? { type: "oauth", access: "user-token", refresh: "refresh-token", expires: Date.now() + 10000 }
+        : kind === "legacy" ? { type: "api_key", env: { AGY_BRIDGE_ENABLED: "1", AGY_BRIDGE_LOGIN_EPOCH: "old" } }
+        : kind === "untagged" ? untagged
+        : kind === "legacy acp" ? legacyAcpCredential()
+        : createAgyBridgeCredential(driver);
+      if (kind === "historical" && original?.type === "oauth") original.loginEpoch = "old";
+      const fixture = await createAuthSyncFixture(t, original);
+      fixture.authentication.setBackend({ label: "Fixture", probe: async () => true, login: async () => { throw new Error("must not log in to backend"); } }, driver);
+      fixture.authentication.status = status;
+      const before = await readFile(fixture.authPath, "utf8");
+      const login = t.mock.method(ModelRuntime.prototype, "login");
+      const logout = t.mock.method(ModelRuntime.prototype, "logout");
+      const managed = kind !== "custom" && kind !== "user oauth";
+      const initialize = status === "authenticated" && managed && ["absent", "legacy", "legacy acp"].includes(kind);
+      const remove = status === "unauthenticated" && managed && original !== undefined;
 
-        assert.equal(login.mock.callCount(), initialize ? 1 : 0);
-        assert.equal(logout.mock.callCount(), remove ? 1 : 0);
-        if (initialize) {
-          assert.equal(result?.type, "oauth");
-          assert.equal(result?.driver, driver);
-          assert.equal(result?.loginEpoch, undefined);
-        } else if (remove) assert.equal(result, undefined);
-        else {
-          assert.deepEqual(result, original);
-          assert.equal(await readFile(fixture.authPath, "utf8"), before, "consistent state must not write");
-        }
-        assert.deepEqual(JSON.parse(await readFile(fixture.authPath, "utf8")).unrelated, unrelated);
-      });
-    }
+      await synchronizeAgyAuthentication(fixture.authentication, driver, fixture.authPath, signal, original);
+      const result = readStoredCredential("agy", fixture.authPath);
+      await synchronizeAgyAuthentication(fixture.authentication, driver, fixture.authPath, signal, result);
+
+      assert.equal(login.mock.callCount(), initialize ? 1 : 0);
+      assert.equal(logout.mock.callCount(), remove ? 1 : 0);
+      if (initialize) {
+        assert.equal(result?.type, "oauth");
+        assert.equal(result?.driver, driver);
+        assert.equal(result?.loginEpoch, undefined);
+      } else if (remove) assert.equal(result, undefined);
+      else {
+        assert.deepEqual(result, original);
+        assert.equal(await readFile(fixture.authPath, "utf8"), before, "consistent state must not write");
+      }
+      assert.deepEqual(JSON.parse(await readFile(fixture.authPath, "utf8")).unrelated, unrelated);
+    });
   }
 }
 
 for (const status of ["authenticated", "unauthenticated"] as const) {
-  for (const current of [undefined, createAgyBridgeCredential("acp"), { type: "api_key", key: "user" } satisfies Credential]) {
+  for (const current of [undefined, legacyAcpCredential(), { type: "api_key", key: "user" } satisfies Credential]) {
     test(`${status} preserves external credential replacement ${current?.type ?? "logout"}`, async (t) => {
       const original = createAgyBridgeCredential("cli");
       const fixture = await createAuthSyncFixture(t, original);
@@ -98,7 +104,7 @@ for (const status of ["authenticated", "unauthenticated"] as const) {
 
 for (const stage of ["runtime creation", "auth conversion"] as const) {
   test(`preserves a credential changed during ${stage}`, async (t) => {
-    const original = createAgyBridgeCredential("acp");
+    const original = legacyAcpCredential();
     const current: Credential = { type: "api_key", key: "user" };
     const fixture = await createAuthSyncFixture(t, original);
     fixture.authentication.status = "authenticated";
@@ -138,7 +144,7 @@ test("first initialization uses Pi to create credential storage", async (t) => {
 });
 
 test("aborted synchronization does not mutate credentials", async (t) => {
-  const original = createAgyBridgeCredential("acp");
+  const original = legacyAcpCredential();
   const fixture = await createAuthSyncFixture(t, original);
   fixture.authentication.status = "authenticated";
   const controller = new AbortController();
@@ -168,7 +174,7 @@ test("two local Pi processes preserve shared credentials and stale snapshots", a
 
   await run(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", source, fixture.authPath, "cli"]);
   const first = await readFile(fixture.authPath, "utf8");
-  await run(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", source, fixture.authPath, "acp"]);
+  await run(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", source, fixture.authPath, "cli"]);
 
   assert.equal(await readFile(fixture.authPath, "utf8"), first);
   const credential = readStoredCredential("agy", fixture.authPath);

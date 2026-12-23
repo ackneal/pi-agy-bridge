@@ -32,7 +32,7 @@ function assertCost(actual: Usage["cost"], expected: Usage["cost"]): void {
   }
 }
 
-for (const id of ["cli", "acp"] as const) {
+for (const id of ["cli"] as const) {
   for (const pricing of ["built-in", "models.json override"] as const) {
     for (const scenario of ["conversation split", "conversation context-only", "standalone summary"] as const) {
       test(`${id}: ${scenario} uses ${pricing} prices from the passed Pi model`, { timeout: 5_000 }, async (t) => {

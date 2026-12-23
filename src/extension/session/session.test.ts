@@ -519,8 +519,8 @@ describe("LiveSessionRegistry", () => {
 for (const { driver, stage } of [
   { driver: "cli", stage: "initial" },
   { driver: "cli", stage: "attached" },
-  { driver: "acp", stage: "preserved" },
-  { driver: "acp", stage: "fully disposed" },
+  { driver: "cli", stage: "preserved" },
+  { driver: "cli", stage: "fully disposed" },
 ] as const) {
   it(`tracks conversation provenance: ${stage}`, async (t) => {
     const session = new LiveSession("identity");

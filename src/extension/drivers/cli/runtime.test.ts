@@ -7,7 +7,7 @@ import { describe, test } from "node:test";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { PromptResponse } from "@agentclientprotocol/sdk/unstable";
 import type { Model, Usage } from "@earendil-works/pi-ai";
-import { AcpSessionClient, RuntimeSession, serializeContent, type CliReasoningEffort, type RuntimeConnection } from "./runtime.ts";
+import { AcpSessionClient, authorizePiMcpPermission, RuntimeSession, serializeContent, type CliReasoningEffort, type RuntimeConnection } from "./runtime.ts";
 import type { BridgeMessage, RuntimeEvent } from "../types.ts";
 
 function option(id: string, value: string): Extract<acp.SessionConfigOption, { type: "select" }> {
@@ -135,14 +135,29 @@ describe("AcpSessionClient lifecycle", () => {
         const connection = new MockConnection();
         const updates: acp.SessionNotification[] = [];
         connection.onSession = () => connection.update();
-        const client = new AcpSessionClient({ ...options, connection, standalone, sessionId: restored ? "mock-session-id" : undefined, systemPrompt: "instructions", onUpdate: (n) => { updates.push(n); } });
+        const client = new AcpSessionClient({
+          ...options,
+          connection,
+          standalone,
+          mcp: { command: "/usr/bin/node", args: ["/bridge/mcp.js", "--endpoint", "unix:///tmp/pi.sock"] },
+          sessionId: restored ? "mock-session-id" : undefined,
+          systemPrompt: "instructions",
+          onUpdate: (n) => { updates.push(n); },
+        });
         t.after(() => client.dispose());
 
         await Promise.all([client.prepare(), client.prepare()]);
         assert.equal(client.id, "mock-session-id");
         assert.equal(connection.requests.filter((r) => r.method === (restored ? "session/load" : "session/new")).length, 1);
         assert.deepEqual(connection.requests[0]?.params, {
-          cwd: options.cwd, mcpServers: [], _meta: { antigravity: { enabledTools: standalone ? [] : ["read_file"], systemPrompt: { append: "instructions" } } },
+          cwd: options.cwd,
+          mcpServers: standalone ? [] : [{ name: "pi-agy-bridge_pi", command: "/usr/bin/node", args: ["/bridge/mcp.js", "--endpoint", "unix:///tmp/pi.sock"], env: [] }],
+          _meta: {
+            antigravity: {
+              ...(standalone ? {} : { eagerMcpServers: ["pi-agy-bridge_pi"] }),
+              systemPrompt: { append: "instructions" },
+            },
+          },
           ...(restored ? { sessionId: "mock-session-id" } : {}),
         });
         assert.deepEqual(updates, []);
@@ -279,7 +294,7 @@ function transcriptCall(step = 5, createdAt = transcriptTime, input = 8461, outp
 }
 
 function transcriptPath(home: string, sessionId: string): string {
-  return path.join(home, "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
+  return path.join(home, "pi-agy-bridge", "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
 }
 
 type AccountingTurn = {
@@ -479,6 +494,111 @@ describe("RuntimeSession transcript accounting", () => {
         const readCount = row.standalone ? 0 : turn.outcome ? 1 : 2;
         assert.deepEqual(reads, Array.from({ length: readCount }, () => transcriptPath(home, sessionId)));
       }
+    });
+  }
+});
+
+describe("authorizePiMcpPermission", () => {
+  const allowOptions = [
+    { optionId: "allow", name: "Allow", kind: "allow_once" as const },
+    { optionId: "deny", name: "Deny", kind: "reject_once" as const },
+  ];
+  const read = "mcp_pi-agy-bridge_pi_read";
+  const readMeta = { mcp: { server: "pi-agy-bridge_pi", tool: "read" } };
+  const selected = { outcome: { outcome: "selected", optionId: "allow" } };
+  const cancelled = { outcome: { outcome: "cancelled" } };
+
+  for (const row of [
+    {
+      name: "approves matching name, title and metadata",
+      call: { toolCallId: "1", name: read, title: `Running ${read}`, _meta: readMeta },
+      expected: selected,
+    },
+    {
+      name: "approves registered metadata with a display title",
+      call: { toolCallId: "1", title: "Read file", _meta: readMeta },
+      expected: selected,
+    },
+    {
+      name: "approves registered eager title without a name",
+      call: { toolCallId: "1", name: null, title: `Run ${read}` },
+      expected: selected,
+    },
+    {
+      name: "rejects foreign name despite Pi title",
+      call: { toolCallId: "1", name: "mcp_other_read", title: `Run ${read}` },
+      expected: cancelled,
+    },
+    {
+      name: "rejects non-Pi name despite Pi metadata",
+      call: { toolCallId: "1", name: "read_file", _meta: readMeta },
+      expected: cancelled,
+    },
+    {
+      name: "rejects foreign eager title despite Pi name",
+      call: { toolCallId: "1", name: read, title: "Running mcp_other_read" },
+      expected: cancelled,
+    },
+    {
+      name: "rejects foreign metadata despite Pi name",
+      call: { toolCallId: "1", kind: "other" as const, name: read, _meta: { mcp: { server: "other", tool: "read" } } },
+      expected: cancelled,
+    },
+    {
+      name: "rejects malformed metadata despite Pi name",
+      call: { toolCallId: "1", name: read, _meta: { mcp: null } },
+      expected: cancelled,
+    },
+    {
+      name: "rejects metadata for a different registered tool than the title",
+      call: { toolCallId: "1", title: "Run mcp_pi-agy-bridge_pi_bash", _meta: readMeta },
+      expected: cancelled,
+    },
+    {
+      name: "rejects a registered tool without allow_once",
+      call: { toolCallId: "1", name: read },
+      options: [{ optionId: "always", name: "Always", kind: "allow_always" as const }],
+      expected: cancelled,
+    },
+    {
+      name: "approves registered eager MCP tool",
+      call: { toolCallId: "1", kind: "other" as const, name: "mcp_pi-agy-bridge_pi_read", title: "Run mcp_pi-agy-bridge_pi_read", rawInput: { path: "a.ts" } },
+      expected: { outcome: { outcome: "selected", optionId: "allow" } },
+    },
+    {
+      name: "rejects unregistered eager MCP tool",
+      call: { toolCallId: "1", kind: "other" as const, name: "mcp_pi-agy-bridge_pi_write", title: "Run mcp_pi-agy-bridge_pi_write", rawInput: {} },
+      expected: { outcome: { outcome: "cancelled" } },
+    },
+    {
+      name: "rejects foreign MCP tool",
+      call: { toolCallId: "1", kind: "other" as const, name: "mcp_other_read", title: "Run mcp_other_read", rawInput: {} },
+      expected: { outcome: { outcome: "cancelled" } },
+    },
+    {
+      name: "rejects mismatched name and title",
+      call: { toolCallId: "1", kind: "other" as const, name: "mcp_pi-agy-bridge_pi_read", title: "Run mcp_pi-agy-bridge_pi_bash", rawInput: {} },
+      expected: { outcome: { outcome: "cancelled" } },
+    },
+    {
+      name: "rejects non-other tool kind",
+      call: { toolCallId: "1", kind: "execute" as const, name: "mcp_pi-agy-bridge_pi_read", title: "Run mcp_pi-agy-bridge_pi_read", rawInput: {} },
+      expected: { outcome: { outcome: "cancelled" } },
+    },
+    {
+      name: "rejects mismatched sessionId",
+      sessionId: "wrong-session",
+      call: { toolCallId: "1", kind: "other" as const, name: "mcp_pi-agy-bridge_pi_read", title: "Run mcp_pi-agy-bridge_pi_read", rawInput: {} },
+      expected: { outcome: { outcome: "cancelled" } },
+    },
+  ]) {
+    test(row.name, () => {
+      const result = authorizePiMcpPermission(
+        { sessionId: row.sessionId ?? "session-1", toolCall: row.call, options: row.options ?? allowOptions },
+        "session-1",
+        new Set(["read", "bash"]),
+      );
+      assert.deepEqual(result, row.expected);
     });
   }
 });

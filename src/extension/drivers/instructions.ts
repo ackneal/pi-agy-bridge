@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Tool } from "@earendil-works/pi-ai";
 import type { BridgeMessage } from "./types.ts";
-import { serializeToolSnippets } from "../provider/context-prompt.ts";
 
 export interface InstructionsConfig {
   readonly referencedContent: string;
@@ -56,34 +55,12 @@ ${config.referencedContent}
 When a skill in Workspace Instructions applies, read its referenced SKILL.md with an available MCP file-reading tool before following it. If no suitable tool is available, do not assume the skill's contents.`;
 }
 
-function appendToolSnippets(instructions: string, tools?: readonly Tool[]): string {
-  const snippets = serializeToolSnippets(tools);
-  if (!snippets) return instructions;
-
-  const target = "## Use the available tools\n";
-  const index = instructions.indexOf(target);
-  if (index === -1) return instructions;
-
-  const sectionEnd = instructions.indexOf("\n\n## ", index);
-  const insertPos = sectionEnd === -1 ? instructions.length : sectionEnd;
-  const before = instructions.slice(0, insertPos);
-  const after = instructions.slice(insertPos);
-
-  return `${before}\n\nAvailable MCP tools:\n${snippets}${after}`;
-}
-
 export function composeSystemPrompt(
   instructions: string,
   messages: readonly BridgeMessage[],
-  tools?: readonly Tool[],
+  _tools?: readonly Tool[],
 ): string {
-  const prompt = messages
-    .filter((message) => message.role === "system")
-    .map((message) => message.content.trim())
-    .filter(Boolean)
-    .join("\n\n");
-  const base = appendToolSnippets(instructions, tools);
-  return prompt ? `${base}\n\n# Workspace Instructions\n\n${prompt}` : base;
+  return composeBaseSystemPrompt(instructions, messages);
 }
 
 export function composeBaseSystemPrompt(

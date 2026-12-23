@@ -25,21 +25,14 @@ export async function decide(input) {
   }
 
   const stepsRoot = path.join(artifact, ".system_generated", "steps");
-  const appMcpRoot = path.join(path.dirname(path.dirname(artifact)), "mcp", "pi-agy-bridge_pi");
-
-  const isStepArtifact = inside(stepsRoot, target);
-  const isMcpTarget = target.endsWith(".json") && inside(appMcpRoot, target);
-
-  if (!isStepArtifact && !isMcpTarget) {
+  if (!inside(stepsRoot, target)) {
     return unauthorized;
   }
 
-  const root = isStepArtifact ? stepsRoot : appMcpRoot;
-
   try {
-    const [resolvedRoot, resolvedTarget] = await Promise.all([realpath(root), realpath(target)]);
+    const [resolvedRoot, resolvedTarget] = await Promise.all([realpath(stepsRoot), realpath(target)]);
     // Reject redirected roots as well as file/directory symlinks escaping the root.
-    if (resolvedRoot !== root || !inside(resolvedRoot, resolvedTarget) || !(await stat(resolvedTarget)).isFile()) {
+    if (resolvedRoot !== stepsRoot || !inside(resolvedRoot, resolvedTarget) || !(await stat(resolvedTarget)).isFile()) {
       return unauthorized;
     }
   } catch {

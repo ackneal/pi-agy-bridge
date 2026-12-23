@@ -1,12 +1,8 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import test from "node:test";
-import type { AssistantMessage, Context, ImageContent, Message, TextContent } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Context, ImageContent, Message } from "@earendil-works/pi-ai";
 import { prepareBridgeMessages } from "./context-prompt.ts";
-import { serializeContent } from "../drivers/acp/runtime.ts";
-import { serializePrompt } from "../drivers/cli/runtime.ts";
+import { serializeContent, serializePrompt } from "../drivers/cli/runtime.ts";
 
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const image: ImageContent = { type: "image", data: "YWJj", mimeType: "image/png" };
@@ -113,24 +109,6 @@ test("assistant message with mixed text and toolCall serializes correctly in his
   assert.ok(blocks[0].text.includes("[Assistant]: executing command"));
   assert.ok(blocks[0].text.includes("[Assistant tool calls]:\n- bash(command=\"echo test\")"));
 });
-
-test("user message containing valid image path automatically hydrates to ImageContent", () => {
-  const tempFile = path.join(os.tmpdir(), `test-auto-hydrate-${Date.now()}.png`);
-  fs.writeFileSync(tempFile, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"));
-  try {
-    const textMsg = `請看這張圖 ${tempFile} 有什麼問題？`;
-    const blocks = serializeContent(prepareBridgeMessages({ messages: [user(textMsg)] }, false, 0));
-    assert.equal(blocks.length, 3);
-    assert.deepEqual(blocks[0], { type: "text", text: `請看這張圖 ${tempFile}` });
-    assert.equal(blocks[1]?.type, "image");
-    assert.equal((blocks[1] as ImageContent).mimeType, "image/png");
-    assert.deepEqual(blocks[2], { type: "text", text: " 有什麼問題？" });
-  } finally {
-    fs.rmSync(tempFile, { force: true });
-  }
-});
-
-
 
 for (const rebuild of [false, true]) {
   test(`mixed conversation retains native current user images (rebuild=${rebuild})`, () => {

@@ -1,51 +1,40 @@
 import { useAuthHomeFixture } from "./auth-home-fixture.ts";
-import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test, { describe, type TestContext } from "node:test";
-import * as acp from "@agentclientprotocol/sdk";
-import { SessionManager, ModelRuntime, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { Provider, Model, Context, AssistantMessage, AssistantMessageEvent, ModelsPublication } from "@earendil-works/pi-ai";
-import { BridgeIPC } from "../bridge/ipc.ts";
+import { ModelRuntime, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Provider, ModelsPublication } from "@earendil-works/pi-ai";
 import { Driver as CliDriver } from "../drivers/cli/driver.ts";
-import { calculateSyncKey } from "../session/session.ts";
-import { Driver as AcpDriver } from "../drivers/acp/driver.ts";
-import { Connection as AcpConnection } from "../drivers/acp/connection.ts";
-import { useExecutable } from "../drivers/acp/executable-fixture.ts";
 import { parseModelsOutput } from "../discovery/models.ts";
-import { prepareDriverCwd } from "../drivers/cwd.ts";
-import type { AgyInput } from "../shared/types.ts";
-import { Bridge, streamProvider } from "./provider.ts";
+import { Bridge } from "./provider.ts";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 useAuthHomeFixture();
 
-describe("driver-scoped model cache restoration", () => {
-  for (const driver of ["cli", "acp"] as const) {
-    for (const tag of [undefined, "cli", "acp"] as const) {
-      test(`${driver} restores model cache with ${tag ?? "no"} driver tag`, async () => {
-        let provider!: Provider;
-        const bridge = new Bridge({
-          on: () => {}, registerCommand: () => {},
-          registerProvider: (registered: Provider) => { provider = registered; },
-        } as unknown as ExtensionAPI, driver === "cli" ? new CliDriver() : new AcpDriver());
-        bridge.start();
-        const models = parseModelsOutput("gemini-3.8-flash-high  Gemini 3.8 Flash (High)")
-          .map((model) => tag === undefined ? model : { ...model, agyDriver: tag });
+describe("model cache restoration", () => {
+  for (const tag of [undefined, "cli", "acp"] as const) {
+    test(`restores model cache with ${tag ?? "no"} legacy driver tag`, async () => {
+      let provider!: Provider;
+      const bridge = new Bridge({
+        on: () => {}, registerCommand: () => {},
+        registerProvider: (registered: Provider) => { provider = registered; },
+      } as unknown as ExtensionAPI, new CliDriver());
+      bridge.start();
+      const models = parseModelsOutput("gemini-3.8-flash-high  Gemini 3.8 Flash (High)")
+        .map((model) => tag === undefined ? model : { ...model, agyDriver: tag });
 
-        await provider.refreshModels!({
-          stored: { models }, allowNetwork: false, signal: new AbortController().signal,
-          publish: async (publication) => { publication.update?.(); return true; },
-        });
-
-        assert.equal(provider.getModels()[0]?.id, "gemini-3.8-flash");
-        assert.equal(bridge.driver.id, driver);
+      await provider.refreshModels!({
+        stored: { models }, allowNetwork: false, signal: new AbortController().signal,
+        publish: async (publication) => { publication.update?.(); return true; },
       });
-    }
+
+      assert.equal(provider.getModels()[0]?.id, "gemini-3.8-flash");
+      assert.equal(bridge.driver.id, "cli");
+    });
   }
 
-  test("new ACP session restores a legacy cached scoped model without network or login", async (t) => {
+  test("new session restores a cached scoped model without network or login", async (t) => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "agy-legacy-scope-"));
     t.after(() => rm(directory, { recursive: true, force: true }));
     const authPath = path.join(directory, "auth.json");
@@ -62,59 +51,51 @@ describe("driver-scoped model cache restoration", () => {
     await runtime.refresh({ providers: ["agy"], allowNetwork: true });
 
     const reopened = await ModelRuntime.create(options);
-    const acpBridge = new Bridge({
+    const nextBridge = new Bridge({
       on: () => {}, registerCommand: () => {},
       registerProvider: reopened.registerNativeProvider.bind(reopened),
-    } as unknown as ExtensionAPI, new AcpDriver());
-    const discovery = t.mock.method(acpBridge.driver, "discoverModels", async () => { throw new Error("Offline restore must not discover models"); });
-    acpBridge.start();
+    } as unknown as ExtensionAPI, new CliDriver());
+    const discovery = t.mock.method(nextBridge.driver, "discoverModels", async () => { throw new Error("Offline restore must not discover models"); });
+    nextBridge.start();
     await reopened.refresh({ providers: ["agy"], allowNetwork: false });
 
     assert.ok(reopened.getModel("agy", "gemini-3.8-flash"));
     assert.equal(discovery.mock.callCount(), 0);
-    assert.equal(acpBridge.driver.id, "acp");
+    assert.equal(nextBridge.driver.id, "cli");
   });
 
   for (const allowNetwork of [false, true]) {
-    test(`ACP scoped models remain available without cache or login: network=${allowNetwork}`, async (t) => {
+    test(`default initialModels remain available without cache or login: network=${allowNetwork}`, async (t) => {
       const directory = await mkdtemp(path.join(os.tmpdir(), "agy-noauth-scope-"));
-      const previousHome = process.env.GEMINI_HOME;
-      process.env.GEMINI_HOME = directory;
-      t.after(async () => {
-        if (previousHome === undefined) delete process.env.GEMINI_HOME;
-        else process.env.GEMINI_HOME = previousHome;
-        await rm(directory, { recursive: true, force: true });
-      });
+      t.after(() => rm(directory, { recursive: true, force: true }));
       const authPath = path.join(directory, "auth.json");
       await writeFile(authPath, JSON.stringify({ agy: { type: "api_key", env: { AGY_BRIDGE_ENABLED: "1" } } }));
       const runtime = await ModelRuntime.create({ authPath, modelsPath: path.join(directory, "models.json"), refreshOnCreate: false });
-      const start = t.mock.method(AcpConnection.prototype, "start", async () => ({ protocolVersion: acp.PROTOCOL_VERSION }));
-      t.mock.method(AcpConnection.prototype, "request", async () => { throw acp.RequestError.authRequired(); });
+      const driver = new CliDriver();
+      const discover = t.mock.method(driver, "discoverModels", async () => { throw new Error("not signed in"); });
       const bridge = new Bridge({
         on: () => {}, registerCommand: () => {},
         registerProvider: runtime.registerNativeProvider.bind(runtime),
-      } as unknown as ExtensionAPI, new AcpDriver());
-      useExecutable(t, process.execPath);
+      } as unknown as ExtensionAPI, driver);
       bridge.start();
       await runtime.refresh({ providers: ["agy"], allowNetwork: false });
 
       await runtime.refresh({ providers: ["agy"], allowNetwork });
 
-      assert.equal(bridge.driver.id, "acp");
+      assert.equal(bridge.driver.id, "cli");
       assert.ok(runtime.getModel("agy", "gemini-3.8-flash"));
-      assert.equal(runtime.getModel("agy", "gemini-3.1-pro"), undefined);
-      assert.equal(start.mock.callCount(), allowNetwork ? 1 : 0);
+      assert.equal(discover.mock.callCount(), allowNetwork ? 1 : 0);
     });
   }
-
 });
+
 describe("CLI catalog discovery and persistence", () => {
   for (const scenario of [
     { name: "cache-only restore", allowNetwork: false, accept: true, fail: false, aborted: false, expected: "claude-sonnet-4-6", publishes: 0 },
     { name: "successful discovery", allowNetwork: true, accept: true, fail: false, aborted: false, expected: "gemini-3.8-flash", publishes: 1 },
     { name: "rejected stale publication", allowNetwork: true, accept: false, fail: false, aborted: false, expected: "claude-sonnet-4-6", publishes: 1 },
     { name: "failed discovery retains cache", allowNetwork: true, accept: true, fail: true, aborted: false, expected: "claude-sonnet-4-6", publishes: 0 },
-    { name: "aborted refresh skips work", allowNetwork: true, accept: true, fail: false, aborted: true, expected: undefined, publishes: 0 },
+    { name: "aborted refresh skips work", allowNetwork: true, accept: true, fail: false, aborted: true, expected: new CliDriver().initialModels[0]?.id, publishes: 0 },
   ]) {
     test(`native Antigravity CLI catalog: ${scenario.name}`, async (t) => {
       const directory = await mkdtemp(path.join(os.tmpdir(), "agy-catalog-"));
@@ -122,7 +103,7 @@ describe("CLI catalog discovery and persistence", () => {
       const agyPath = path.join(directory, "agy");
       await writeFile(agyPath, scenario.fail
         ? '#!/bin/sh\nexit 7\n'
-        : '#!/bin/sh\ncase " $* " in *" --input-format "*) printf \'{"event":"init"}\\n\'; while :; do sleep 1; done;; esac\nprintf "gemini-3.8-flash-high  Gemini 3.8 Flash (High)\\n"\n', { mode: 0o755 });
+        : '#!/bin/sh\nprintf "gemini-3.8-flash-high  Gemini 3.8 Flash (High)\\n"\n', { mode: 0o755 });
       let provider: Provider | undefined;
       const pi = {
         on: () => {}, registerCommand: () => {},
@@ -147,7 +128,7 @@ describe("CLI catalog discovery and persistence", () => {
           const accepted = !publication.persist || scenario.accept;
           if (accepted) publication.update?.();
           return accepted;
-        }
+        },
       });
 
       assert.equal(result, undefined);
@@ -190,7 +171,7 @@ describe("CLI catalog discovery and persistence", () => {
     await writeFile(modelsPath, JSON.stringify({ providers: { agy: {
       modelOverrides: { "gemini-3.8-flash": { contextWindow: 123456, maxTokens: 4321, cost: { input: 9, output: 10, cacheRead: 2, cacheWrite: 3 } } },
     } } }));
-    await writeFile(agyPath, '#!/bin/sh\ncase " $* " in *" --input-format "*) printf \'{"event":"init"}\\n\'; while :; do sleep 1; done;; esac\nprintf "gemini-3.8-flash-high  Gemini 3.8 Flash (High)\\ngemini-3.1-pro-high  Gemini 3.1 Pro (High)\\n"\n', { mode: 0o755 });
+    await writeFile(agyPath, '#!/bin/sh\nprintf "gemini-3.8-flash-high  Gemini 3.8 Flash (High)\\ngemini-3.1-pro-high  Gemini 3.1 Pro (High)\\n"\n', { mode: 0o755 });
     const authPath = path.join(directory, "auth.json");
     await writeFile(authPath, JSON.stringify({ agy: { type: "api_key", env: { AGY_BRIDGE_ENABLED: "1" } } }));
     const runtime = await ModelRuntime.create({ modelsPath, authPath, refreshOnCreate: false });
@@ -250,5 +231,4 @@ describe("CLI catalog discovery and persistence", () => {
     assert.deepEqual(next.getModel("agy", "gemini-3.1-pro")?.cost, defaultCost);
     assert.deepEqual(next.getModel("agy", "gemini-3.8-flash")?.cost, { input: 9, output: 10, cacheRead: 2, cacheWrite: 3, tiers: undefined });
   });
-
 });
