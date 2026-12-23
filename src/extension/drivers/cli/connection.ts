@@ -249,12 +249,26 @@ export class Connection {
   }
 
   private signalGroup(signal: NodeJS.Signals): void {
-    const pid = this.child?.pid;
-    if (pid === undefined) return;
+    const child = this.child;
+    const pid = child?.pid;
+    if (!child || pid === undefined) return;
 
     try { process.kill(-pid, signal); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") return;
+      if (code === "EPERM") {
+        // Once Node reaps the child, pid may be reused by an unrelated process.
+        if (child.exitCode !== null || child.signalCode !== null) return;
+
+        // macOS kill(-pid, ...) can return EPERM while an un-reaped zombie remains in the group.
+        try { process.kill(pid, signal); return; }
+        catch (directError) {
+          if ((directError as NodeJS.ErrnoException).code === "ESRCH") return;
+          throw directError;
+        }
+      }
+      throw error;
     }
   }
 

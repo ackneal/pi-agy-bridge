@@ -185,3 +185,82 @@ for (const requestTimeoutMs of [0, -1, Infinity, NaN]) {
     assert.throws(() => new Connection({ executable: process.execPath, cwd: process.cwd(), requestTimeoutMs }), /positive and finite/);
   });
 }
+
+for (const row of [
+  {
+    name: "ignores group EPERM without signaling direct pid after child is reaped",
+    ignoreSigterm: false,
+    directCode: "EPERM",
+    expectDirectSignal: false,
+    shouldReject: false,
+  },
+  {
+    name: "falls back to direct pid on group EPERM while un-reaped and ignores ESRCH",
+    ignoreSigterm: true,
+    directCode: "ESRCH",
+    expectDirectSignal: true,
+    shouldReject: false,
+  },
+  {
+    name: "propagates EPERM when un-reaped direct pid also fails with EPERM",
+    ignoreSigterm: true,
+    directCode: "EPERM",
+    expectDirectSignal: true,
+    shouldReject: true,
+  },
+] as const) {
+  test(`Connection.dispose ${row.name}`, async (t) => {
+    const connection = new Connection({
+      executable: process.execPath,
+      cwd: process.cwd(),
+      args: ["-e", `
+        if (${row.ignoreSigterm}) process.on('SIGTERM', () => {});
+        const readline = require('node:readline');
+        readline.createInterface({ input: process.stdin }).on('line', (line) => {
+          const { id } = JSON.parse(line);
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: 1 } }) + '\\n');
+        });
+        setInterval(() => {}, 1000);
+      `],
+      requestTimeoutMs: 5000,
+    });
+
+    await connection.start();
+    const child = (connection as unknown as {
+      child: { pid: number; exitCode: number | null; signalCode: NodeJS.Signals | null };
+    }).child;
+    const realKill = process.kill.bind(process);
+    let directSignals = 0;
+    t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+      if (pid === -child.pid && signal === "SIGKILL") {
+        const err = new Error("kill EPERM") as NodeJS.ErrnoException;
+        err.code = "EPERM";
+        throw err;
+      }
+      if (pid === child.pid && signal === "SIGKILL") {
+        directSignals++;
+        try { realKill(-child.pid, "SIGKILL"); } catch {}
+        const err = new Error(`kill ${row.directCode}`) as NodeJS.ErrnoException;
+        err.code = row.directCode;
+        throw err;
+      }
+      return realKill(pid, signal);
+    });
+
+    try {
+      if (row.shouldReject) {
+        await assert.rejects(connection.dispose(), (error: unknown) => {
+          assert.ok(error instanceof AggregateError);
+          assert.equal(error.message, "ACP cleanup failed");
+          assert.match(String(error.errors[0]), /ACP process-group cleanup failed/);
+          return true;
+        });
+      } else {
+        await connection.dispose();
+      }
+      assert.equal(directSignals, row.expectDirectSignal ? 1 : 0);
+    } finally {
+      try { realKill(-child.pid, "SIGKILL"); } catch {}
+    }
+  });
+}
